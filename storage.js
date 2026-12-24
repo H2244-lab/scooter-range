@@ -20,10 +20,10 @@
   };
 
   var DEFAULT_ROUTES = [
-    { id: 'rt-1', label: '附近买菜/拿快递', km: 1.5, note: '短途出行' },
-    { id: 'rt-2', label: '校园/上班单程', km: 3.5, note: '日常通勤' },
-    { id: 'rt-3', label: '市区往返', km: 8.0, note: '中程往返' },
-    { id: 'rt-4', label: '长途兜风', km: 12.0, note: '较长距离' }
+    { id: 'rt-1', icon: 'bag', label: '附近买菜/拿快递', km: 1.5, note: '短途出行' },
+    { id: 'rt-2', icon: 'work', label: '校园/上班单程', km: 3.5, note: '日常通勤' },
+    { id: 'rt-3', icon: 'city', label: '市区往返', km: 8.0, note: '中程往返' },
+    { id: 'rt-4', icon: 'wind', label: '长途兜风', km: 12.0, note: '较长距离' }
   ];
 
   function newId(prefix) {
@@ -64,10 +64,16 @@
 
   function normCharge(c) {
     if (!c || typeof c.id !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(c.time)) return null;
+    var depth = (c.depth === 'empty' || c.depth === 'half' || c.depth === 'topup') ? c.depth : 'auto';
+    var tags = Array.isArray(c.tags)
+      ? c.tags.filter(function (t) { return typeof t === 'string' && t; }).slice(0, 6)
+      : [];
     return {
       id: c.id,
       time: c.time,
       note: typeof c.note === 'string' ? c.note.slice(0, 40) : '',
+      depth: depth,
+      tags: tags,
       curve: normCurve(c.curve)
     };
   }
@@ -127,6 +133,7 @@
         ? m.routes.filter(function (rt) { return rt && rt.label && Number(rt.km) > 0; }).map(function (rt) {
             return {
               id: rt.id || newId('rt'),
+              icon: typeof rt.icon === 'string' ? rt.icon : 'pin',
               label: String(rt.label).slice(0, 18),
               km: Math.round(Number(rt.km) * 10) / 10,
               note: typeof rt.note === 'string' ? rt.note.slice(0, 24) : ''
