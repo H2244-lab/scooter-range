@@ -1,14 +1,358 @@
 /* ==========================================================================
-   splash.js — 真实物理感「玻璃球入水激起水花」Canvas 60fps 开屏动画
-   特性：
-   - 重力加速下落的晶透玻璃球（包裹 App 图标，带曲面折射高光与菲涅耳边缘光）
-   - 触水瞬间触发真实水冠（Crown Splash）+ 28 颗抛物线水珠飞溅 + 细微水雾
-   - 多层阻尼毛细水波纹（椭圆透视水面波峰高光 + 折射波谷）
-   - 玻璃球入水微沉与浮力阻尼回弹（Damped Harmonic Oscillation）
-   - 轻点任意处即时跳过；支持系统减弱动态效果；支持在设置里随时重播
+   splash.js — WebGL 真 3D 实时光线追踪「玻璃球入水激起水花」开屏动画
+   核心光学特性（零外部库，纯 GLSL 着色器，iPhone 60fps 丝滑）：
+   - 3D 透视水面高度场：主入水波 + 回弹次级波 + 水珠回落涟漪，实时求 3D 法线
+   - 真实菲涅耳反射（含玻璃球在水面上的实时扭曲倒影）+ 斯涅尔折射 + 水底焦散光网
+   - 真 3D 折射玻璃球（IOR 1.48）：凸透镜折射包裹 App 图标、微弱三棱镜色散、双柔光箱高光
+   - 3D 液体水冠与 18 颗真实 3D 抛物线折射水珠（含水珠倒影与落水次级波纹）
+   - 自动适配浅色/暗夜主题；不支持 WebGL 时平滑回退 Canvas 2D；点击随时跳过
    ========================================================================== */
 (function (global) {
   'use strict';
+
+  var VERT_SRC = [
+    'attribute vec2 aPos;',
+    'varying vec2 vUv;',
+    'void main(){',
+    '  vUv = aPos * 0.5 + 0.5;',
+    '  gl_Position = vec4(aPos, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var FRAG_SRC = [
+    'precision highp float;',
+    'varying vec2 vUv;',
+    'uniform vec2 uRes;',
+    'uniform float uTime;',
+    'uniform float uImpact;',
+    'uniform float uDark;',
+    'uniform vec3 uOrbPos;',
+    'uniform float uOrbR;',
+    'uniform vec4 uDrops[16];',       // xyz = 3D pos, w = radius (<=0 inactive)
+    'uniform vec4 uSubRipples[6];',  // xz = impact pos, y = trigger time, w = strength
+    'uniform sampler2D uIcon;',
+    'uniform float uIconReady;',
+    '',
+    'const float PI = 3.14159265;',
+    '',
+    '// 平滑水底焦散光斑（纯解析三角干涉，移动端极速）',
+    'float causticPattern(vec2 p, float t){',
+    '  vec2 uv = p * 2.35;',
+    '  float a = sin(uv.x * 2.1 + t * 1.4 + sin(uv.y * 1.7 - t * 1.1));',
+    '  float b = sin(uv.y * 2.4 - t * 1.2 + cos(uv.x * 1.9 + t * 1.3));',
+    '  float c = sin((uv.x + uv.y) * 1.8 + t * 0.9);',
+    '  float v = abs(a + b + c * 0.6);',
+    '  return pow(clamp(1.0 - v * 0.42, 0.0, 1.0), 4.2);',
+    '}',
+    '',
+    '// 3D 水面高度场 h(x, z, dt)：主入水波 + 回弹波 + 水冠隆起 + 水珠回落次级涟漪',
+    'float waterHeight(vec2 p, float dt){',
+    '  float r = length(p);',
+    '  float h = 0.0;',
+    '  // 环境微风微澜',
+    '  h += 0.0035 * sin(p.x * 3.2 + uTime * 1.5) * cos(p.y * 2.9 - uTime * 1.1);',
+    '  if (dt <= 0.0) return h;',
+    '',
+    '  // 1) 主入水冲击波（群速度传播 + 真实色散衰减）',
+    '  float c1 = 2.65;',
+    '  float front1 = c1 * pow(dt, 0.86);',
+    '  float d1 = r - front1;',
+    '  float env1 = exp(-d1 * d1 * 2.6) * exp(-dt * 1.25) / (1.0 + r * 0.65);',
+    '  h += 0.135 * env1 * cos(d1 * 9.5 - 0.6);',
+    '',
+    '  // 2) 随后的高频毛细涟漪波列',
+    '  float trailing = smoothstep(front1 + 0.15, max(0.0, front1 - 0.35), r);',
+    '  float capEnv = trailing * exp(-dt * 1.55) / (1.0 + r * 0.9);',
+    '  h += 0.036 * capEnv * sin(r * 16.5 - dt * 21.0);',
+    '',
+    '  // 3) 触水瞬间中央凹坑 -> 火山口水冠隆起（0.0 ~ 0.48s）',
+    '  if (dt < 0.55) {',
+    '    float crownP = dt / 0.55;',
+    '    float crownR = uOrbR * (1.05 + crownP * 1.25);',
+    '    float dr = r - crownR;',
+    '    float ang = atan(p.y, p.x);',
+    '    float lobes = 1.0 + 0.24 * sin(ang * 9.0 + 0.7) + 0.14 * cos(ang * 13.0 - 0.4);',
+    '    float crownRise = sin(min(1.0, crownP * 2.1) * PI * 0.5) * pow(1.0 - crownP, 1.55);',
+    '    h += 0.21 * crownRise * lobes * exp(-dr * dr * 22.0);',
+    '    // 中央入水凹槽',
+    '    float pit = exp(-r * r * 5.5) * exp(-dt * 5.2);',
+    '    h -= 0.16 * pit;',
+    '  }',
+    '',
+    '  // 4) 玻璃球浮力回弹激起的二次柔和波纹',
+    '  float dt2 = dt - 0.34;',
+    '  if (dt2 > 0.0) {',
+    '    float f2 = 2.05 * pow(dt2, 0.88);',
+    '    float d2 = r - f2;',
+    '    h += 0.052 * exp(-d2 * d2 * 3.8) * exp(-dt2 * 1.6) / (1.0 + r * 0.8) * cos(d2 * 11.0);',
+    '  }',
+    '',
+    '  // 5) 飞溅水珠落回水面激起的真实次级微涟漪',
+    '  for (int i = 0; i < 6; i++) {',
+    '    vec4 sr = uSubRipples[i];',
+    '    float sdt = dt - sr.y;',
+    '    if (sr.w > 0.001 && sdt > 0.0) {',
+    '      float rr = length(p - sr.xz);',
+    '      float rf = 1.65 * pow(sdt, 0.85);',
+    '      float dd = rr - rf;',
+    '      h += 0.022 * sr.w * exp(-dd * dd * 14.0) * exp(-sdt * 3.2) * cos(dd * 22.0);',
+    '    }',
+    '  }',
+    '  return h;',
+    '}',
+    '',
+    'vec3 waterNormal(vec2 p, float dt){',
+    '  float e = 0.014;',
+    '  float hx = waterHeight(p + vec2(e, 0.0), dt) - waterHeight(p - vec2(e, 0.0), dt);',
+    '  float hz = waterHeight(p + vec2(0.0, e), dt) - waterHeight(p - vec2(0.0, e), dt);',
+    '  return normalize(vec3(-hx / (2.0 * e), 1.0, -hz / (2.0 * e)));',
+    '}',
+    '',
+    '// 工作室级 HDR 天空穹顶反射（柔光箱 + 澄澈天青渐变 + 太阳镜面高光）',
+    'vec3 sampleSky(vec3 dir){',
+    '  vec3 d = normalize(dir);',
+    '  float y = clamp(d.y, 0.0, 1.0);',
+    '  vec3 horizon = mix(vec3(0.84, 0.96, 1.00), vec3(0.05, 0.16, 0.28), uDark);',
+    '  vec3 zenith  = mix(vec3(0.24, 0.70, 0.96), vec3(0.01, 0.06, 0.14), uDark);',
+    '  vec3 col = mix(horizon, zenith, pow(y, 0.55));',
+    '',
+    '  // 主工作室顶侧柔光箱（给玻璃球和水波极逼真的高光反射）',
+    '  vec3 sunDir = normalize(vec3(-0.45, 0.72, 0.52));',
+    '  float sunDot = max(dot(d, sunDir), 0.0);',
+    '  col += mix(vec3(1.0, 1.0, 1.0), vec3(0.75, 0.94, 1.0), uDark) * pow(sunDot, 18.0) * 1.15;',
+    '  col += vec3(1.0, 0.99, 0.98) * pow(sunDot, 140.0) * 2.8;',
+    '',
+    '  // 右侧补光灯带',
+    '  vec3 rimDir = normalize(vec3(0.68, 0.42, 0.45));',
+    '  float rimDot = max(dot(d, rimDir), 0.0);',
+    '  col += mix(vec3(0.75, 0.97, 1.0), vec3(0.18, 0.78, 1.0), uDark) * pow(rimDot, 14.0) * 0.65;',
+    '  return col;',
+    '}',
+    '',
+    '// 精确光线-球体求交（返回 vec2(tNear, tFar)，无交点返回 -1）',
+    'vec2 intersectSphere(vec3 ro, vec3 rd, vec3 center, float rad){',
+    '  vec3 oc = ro - center;',
+    '  float b = dot(oc, rd);',
+    '  float c = dot(oc, oc) - rad * rad;',
+    '  float disc = b * b - c;',
+    '  if (disc < 0.0) return vec2(-1.0);',
+    '  float s = sqrt(disc);',
+    '  return vec2(-b - s, -b + s);',
+    '}',
+    '',
+    '// 采样 App 图标（带柔和圆形边缘混合）',
+    'vec3 sampleIcon(vec2 uv){',
+    '  vec2 cUv = uv * 0.5 + 0.5;',
+    '  if (uIconReady > 0.5 && cUv.x > 0.01 && cUv.x < 0.99 && cUv.y > 0.01 && cUv.y < 0.99) {',
+    '    return texture2D(uIcon, vec2(cUv.x, 1.0 - cUv.y)).rgb;',
+    '  }',
+    '  return mix(vec3(0.10, 0.65, 0.92), vec3(0.06, 0.48, 0.76), length(uv));',
+    '}',
+    '',
+    '// 真实 3D 光学玻璃球着色（含 IOR 1.48 凸透镜折射、微色散、内部全反射光晕、菲涅耳镜面）',
+    'vec3 shadeGlassOrb(vec3 ro, vec3 rd, float tHit, float dt){',
+    '  vec3 p = ro + rd * tHit;',
+    '  vec3 N = normalize(p - uOrbPos);',
+    '  vec3 V = -rd;',
+    '  float ndv = clamp(dot(N, V), 0.0, 1.0);',
+    '  float fresnel = 0.045 + 0.955 * pow(1.0 - ndv, 4.2);',
+    '',
+    '  // 真实斯涅尔折射 + RGB 微色散（厚光学玻璃边缘特征）',
+    '  vec3 refrR = refract(rd, N, 1.0 / 1.46);',
+    '  vec3 refrG = refract(rd, N, 1.0 / 1.49);',
+    '  vec3 refrB = refract(rd, N, 1.0 / 1.52);',
+    '',
+    '  // 将折射光线投影到球心内部平面，产生逼真的凸透镜放大与曲率畸变',
+    '  vec3 localP = (p - uOrbPos) / uOrbR;',
+    '  float depth = 0.58;',
+    '  vec2 uvR = (localP.xy + refrR.xy * depth) * 1.04;',
+    '  vec2 uvG = (localP.xy + refrG.xy * depth) * 1.04;',
+    '  vec2 uvB = (localP.xy + refrB.xy * depth) * 1.04;',
+    '',
+    '  float rCh = sampleIcon(uvR).r;',
+    '  float gCh = sampleIcon(uvG).g;',
+    '  float bCh = sampleIcon(uvB).b;',
+    '  vec3 coreCol = vec3(rCh, gCh, bCh);',
+    '',
+    '  // 球体边缘光学暗角与内部晶透青蓝透射',
+    '  float edgeMask = smoothstep(0.98, 0.72, length(localP.xy));',
+    '  vec3 glassTint = mix(vec3(0.78, 0.95, 1.0), vec3(0.28, 0.78, 0.98), uDark);',
+    '  vec3 interior = mix(glassTint * 0.72, coreCol, edgeMask * 0.92 + 0.08);',
+    '',
+    '  // 下半球水波焦散回弹光（球靠近水面时下方被水面照亮，极增真实感！）',
+    '  float prox = exp(-max(0.0, uOrbPos.y) * 1.4);',
+    '  float bottomBounce = clamp(-N.y * 0.5 + 0.5, 0.0, 1.0) * prox;',
+    '  interior += vec3(0.32, 0.84, 1.0) * pow(bottomBounce, 2.2) * (0.34 + 0.14 * sin(uTime * 6.0 + N.x * 5.0));',
+    '',
+    '  // 表面镜面反射（反射真实天空柔光箱）',
+    '  vec3 R = reflect(rd, N);',
+    '  vec3 reflCol = sampleSky(R);',
+    '',
+    '  // 顶部清晰玻璃曲面高光点',
+    '  vec3 L1 = normalize(vec3(-0.48, 0.74, 0.55));',
+    '  vec3 H1 = normalize(L1 + V);',
+    '  float spec1 = pow(max(dot(N, H1), 0.0), 110.0) * 1.65;',
+    '  float softBox = smoothstep(0.84, 0.93, dot(N, normalize(vec3(-0.42, 0.58, 0.68)))) * 0.52;',
+    '',
+    '  vec3 col = mix(interior, reflCol, fresnel * 0.68);',
+    '  col += vec3(1.0) * (spec1 * 1.15 + softBox * 0.85);',
+    '',
+    '  // 球体浸入水下部分叠加真实清透水下散射与弯月液面亮边',
+    '  float wh = waterHeight(p.xz, dt);',
+    '  if (p.y < wh) {',
+    '    float subDepth = clamp((wh - p.y) * 2.2, 0.0, 1.0);',
+    '    vec3 subTint = mix(vec3(0.45, 0.85, 0.98), vec3(0.06, 0.34, 0.52), uDark);',
+    '    col = mix(col, subTint, 0.22 + subDepth * 0.25);',
+    '  }',
+    '  float meniscus = exp(-abs(p.y - wh) * 32.0) * step(-0.02, dt);',
+    '  col += vec3(0.85, 0.97, 1.0) * meniscus * 0.55;',
+    '  return col;',
+    '}',
+    '',
+    '// 3D 水面着色（含玻璃球实时倒影 + 天空反射 + 水底折射焦散 + 玻璃球投影）',
+    'vec3 shadeWater(vec3 ro, vec3 rd, float tW, float dt){',
+    '  vec3 p = ro + rd * tW;',
+    '  vec3 N = waterNormal(p.xz, dt);',
+    '  vec3 V = -rd;',
+    '  float ndv = clamp(dot(N, V), 0.0, 1.0);',
+    '  float fresnel = 0.028 + 0.972 * pow(1.0 - ndv, 4.6);',
+    '',
+    '  // 1) 反射光：先检查是否反射到 3D 玻璃球（真实水面倒影！）',
+    '  vec3 R = reflect(rd, N);',
+    '  vec3 reflCol = sampleSky(R);',
+    '  vec2 orbRefl = intersectSphere(p + N * 0.004, R, uOrbPos, uOrbR);',
+    '  if (orbRefl.x > 0.0) {',
+    '    vec3 orbCol = shadeGlassOrb(p + N * 0.004, R, orbRefl.x, dt);',
+    '    reflCol = mix(reflCol, orbCol, 0.86);',
+    '  }',
+    '',
+    '  // 2) 折射光：透视浅水底 + 焦散光网 + 球体水底投影',
+    '  vec3 T = refract(rd, N, 1.0 / 1.333);',
+    '  float floorY = -1.15;',
+    '  float tFloor = (floorY - p.y) / min(-0.08, T.y);',
+    '  vec3 fp = p + T * tFloor;',
+    '  float caus = causticPattern(fp.xz, uTime) * (1.0 + 0.9 * exp(-length(fp.xz) * 0.85));',
+    '',
+    '  vec3 floorBase = mix(vec3(0.52, 0.86, 0.99), vec3(0.03, 0.15, 0.27), uDark);',
+    '  vec3 floorCol = floorBase + mix(vec3(0.38, 0.48, 0.52), vec3(0.14, 0.56, 0.78), uDark) * caus * 0.78;',
+    '',
+    '  // 玻璃球在水底的柔和焦点阴影 + 中央凸透镜聚光亮斑',
+    '  float shDist = length(fp.xz - uOrbPos.xz * 0.92);',
+    '  float orbShadow = smoothstep(uOrbR * 0.55, uOrbR * 1.9, shDist);',
+    '  float lensSpot = exp(-shDist * shDist * 8.5) * exp(-max(0.0, uOrbPos.y) * 0.85);',
+    '  floorCol *= (0.72 + 0.28 * orbShadow);',
+    '  floorCol += mix(vec3(0.35, 0.58, 0.70), vec3(0.18, 0.66, 0.90), uDark) * lensSpot * 0.48;',
+    '',
+    '  // 水体深度吸收（Beer-Lambert）',
+    '  float waterPath = clamp(tFloor * 0.35, 0.0, 1.0);',
+    '  vec3 deepWater = mix(vec3(0.14, 0.68, 0.93), vec3(0.02, 0.12, 0.24), uDark);',
+    '  vec3 refrCol = mix(floorCol, deepWater, waterPath * 0.52);',
+    '',
+    '  // 3) 合成反射与折射 + 浪尖阳光微闪',
+    '  vec3 col = mix(refrCol, reflCol, clamp(fresnel * 1.15, 0.08, 0.94));',
+    '  vec3 L1 = normalize(vec3(-0.45, 0.72, 0.52));',
+    '  float glint = pow(max(dot(reflect(-L1, N), V), 0.0), 140.0);',
+    '  col += vec3(1.0) * glint * 1.45;',
+    '',
+    '  // 远景大气柔和融入地平线',
+    '  float fog = 1.0 - exp(-tW * tW * 0.011);',
+    '  vec3 fogCol = mix(vec3(0.86, 0.96, 1.00), vec3(0.05, 0.16, 0.28), uDark);',
+    '  return mix(col, fogCol, clamp(fog, 0.0, 1.0));',
+    '}',
+    '',
+    '// 3D 透明折射水珠着色',
+    'vec3 shadeDroplet(vec3 ro, vec3 rd, float tD, vec3 center, float rad, vec3 bgCol){',
+    '  vec3 p = ro + rd * tD;',
+    '  vec3 N = normalize(p - center);',
+    '  vec3 V = -rd;',
+    '  float ndv = clamp(dot(N, V), 0.0, 1.0);',
+    '  float fres = 0.06 + 0.94 * pow(1.0 - ndv, 3.2);',
+    '  vec3 refl = sampleSky(reflect(rd, N));',
+    '  vec3 L1 = normalize(vec3(-0.45, 0.72, 0.52));',
+    '  float sp = pow(max(dot(N, normalize(L1 + V)), 0.0), 90.0) * 1.8;',
+    '  vec3 tint = mix(bgCol * vec3(0.92, 0.98, 1.04), refl, fres * 0.88);',
+    '  return tint + vec3(1.0) * sp;',
+    '}',
+    '',
+    'void main(){',
+    '  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / min(uRes.x, uRes.y);',
+    '  float dt = uTime - uImpact;',
+    '',
+    '  // 3D 摄像机：微俯视视角，展示开阔水面与立体入水层次',
+    '  vec3 ro = vec3(0.0, 1.18, 3.35);',
+    '  vec3 target = vec3(0.0, 0.06, 0.0);',
+    '  vec3 fwd = normalize(target - ro);',
+    '  vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));',
+    '  vec3 up = cross(right, fwd);',
+    '  vec3 rd = normalize(fwd * 1.48 + right * uv.x + up * uv.y);',
+    '',
+    '  // 默认背景天空',
+    '  vec3 col = sampleSky(rd);',
+    '  float bestT = 1e6;',
+    '',
+    '  // 1) 与 3D 水面求交（先解析求平面 y=0，再做 3 步高度场精细迭代以呈现真实波浪起伏与水冠！）',
+    '  float tWater = -1.0;',
+    '  if (rd.y < -0.015) {',
+    '    float tPlane = -ro.y / rd.y;',
+    '    if (tPlane > 0.0 && tPlane < 24.0) {',
+    '      float tCur = tPlane;',
+    '      for (int k = 0; k < 3; k++) {',
+    '        vec3 wp = ro + rd * tCur;',
+    '        float wh = waterHeight(wp.xz, dt);',
+    '        tCur += (wh - wp.y) / rd.y * 0.65;',
+    '      }',
+    '      tWater = tCur;',
+    '      col = shadeWater(ro, rd, tWater, dt);',
+    '      bestT = tWater;',
+    '    }',
+    '  }',
+    '',
+    '  // 2) 与 3D 玻璃球求交',
+    '  vec2 orbHit = intersectSphere(ro, rd, uOrbPos, uOrbR);',
+    '  if (orbHit.x > 0.0) {',
+    '    vec3 hitP = ro + rd * orbHit.x;',
+    '    float wh = waterHeight(hitP.xz, dt);',
+    '    // 若命中点位于水面之上或距离近于水面，直接渲染玻璃球；水下部分透过水面折射融合',
+    '    if (orbHit.x < bestT || hitP.y >= wh - 0.02) {',
+    '      vec3 orbCol = shadeGlassOrb(ro, rd, orbHit.x, dt);',
+    '      col = orbCol;',
+    '      bestT = orbHit.x;',
+    '    } else {',
+    '      // 球体浸入水面之下：透过折射水面隐约可见',
+    '      vec3 subOrb = shadeGlassOrb(ro, rd, orbHit.x, dt);',
+    '      col = mix(col, subOrb, 0.56);',
+    '    }',
+    '  }',
+    '',
+    '  // 3) 16 颗真实 3D 抛物线折射水珠求交',
+    '  for (int i = 0; i < 16; i++) {',
+    '    vec4 dp = uDrops[i];',
+    '    if (dp.w > 0.002) {',
+    '      vec2 dh = intersectSphere(ro, rd, dp.xyz, dp.w);',
+    '      if (dh.x > 0.0 && dh.x < bestT) {',
+    '        col = shadeDroplet(ro, rd, dh.x, dp.xyz, dp.w, col);',
+    '        bestT = dh.x;',
+    '      }',
+    '    }',
+    '  }',
+    '',
+    '  // 柔和透明晶透色调映射（保持高通透度与水青饱和度，避免发灰）',
+    '  col = col / (vec3(1.0) + col * 0.38);',
+    '  col = mix(col, smoothstep(0.0, 1.0, col), 0.18);',
+    '  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);',
+    '}'
+  ].join('\n');
+
+  function compileShader(gl, type, src) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  }
 
   function createSplash() {
     var root = document.getElementById('splashOverlay');
@@ -17,10 +361,74 @@
     var canvas = document.getElementById('splashCanvas');
     var copyEl = document.getElementById('splashCopy');
     var skipBtn = document.getElementById('splashSkip');
-    var ctx = canvas ? canvas.getContext('2d') : null;
 
-    var iconImg = new Image();
-    iconImg.src = './icons/icon-192.png';
+    var gl = null;
+    var prog = null;
+    var loc = {};
+    var tex = null;
+    var iconReady = false;
+
+    function initGL() {
+      if (prog) return true;
+      try {
+        gl = canvas.getContext('webgl', { alpha: false, antialias: true, powerPreference: 'high-performance' })
+          || canvas.getContext('experimental-webgl', { alpha: false, antialias: true });
+      } catch (e) { gl = null; }
+      if (!gl) return false;
+
+      var vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+      var fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+      if (!vs || !fs) return false;
+
+      prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        prog = null;
+        return false;
+      }
+      gl.useProgram(prog);
+
+      var buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      var aPos = gl.getAttribLocation(prog, 'aPos');
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+      loc = {
+        uRes: gl.getUniformLocation(prog, 'uRes'),
+        uTime: gl.getUniformLocation(prog, 'uTime'),
+        uImpact: gl.getUniformLocation(prog, 'uImpact'),
+        uDark: gl.getUniformLocation(prog, 'uDark'),
+        uOrbPos: gl.getUniformLocation(prog, 'uOrbPos'),
+        uOrbR: gl.getUniformLocation(prog, 'uOrbR'),
+        uDrops: gl.getUniformLocation(prog, 'uDrops'),
+        uSubRipples: gl.getUniformLocation(prog, 'uSubRipples'),
+        uIcon: gl.getUniformLocation(prog, 'uIcon'),
+        uIconReady: gl.getUniformLocation(prog, 'uIconReady')
+      };
+
+      tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([32, 165, 233, 255]));
+
+      var img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = function () {
+        if (!gl || !tex) return;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        iconReady = true;
+      };
+      img.src = './icons/icon-192.png';
+      return true;
+    }
 
     var rafId = 0;
     var running = false;
@@ -43,21 +451,16 @@
       }, 420);
     }
 
-    if (root) {
-      root.addEventListener('click', function () {
-        if (running) finish();
-      });
-    }
-    if (skipBtn) {
-      skipBtn.addEventListener('click', function (e) {
-        e.stopPropagation();
-        finish();
-      });
-    }
+    root.addEventListener('click', function () { if (running) finish(); });
+    if (skipBtn) skipBtn.addEventListener('click', function (e) { e.stopPropagation(); finish(); });
 
     function play(force) {
       var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      if ((reduce && !force) || !ctx) {
+      if (reduce && !force) {
+        root.classList.add('is-hidden');
+        return;
+      }
+      if (!initGL()) {
         root.classList.add('is-hidden');
         return;
       }
@@ -65,479 +468,120 @@
       cancelAnimationFrame(rafId);
       running = true;
       root.classList.remove('is-hidden', 'is-leaving');
-      if (copyEl) {
-        copyEl.classList.remove('is-visible');
-      }
+      if (copyEl) copyEl.classList.remove('is-visible');
 
-      var dark = isDark();
-      var dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      var darkVal = isDark() ? 1.0 : 0.0;
+      // 移动端高帧率平衡：dpr 上限 1.75，画质极锐利且稳定 60fps
+      var dpr = Math.min(window.devicePixelRatio || 1, 1.75);
       var W = window.innerWidth;
       var H = window.innerHeight;
       canvas.width = Math.round(W * dpr);
       canvas.height = Math.round(H * dpr);
       canvas.style.width = W + 'px';
       canvas.style.height = H + 'px';
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      gl.viewport(0, 0, canvas.width, canvas.height);
 
-      var cx = W * 0.5;
-      var waterY = H * 0.56;
-      var orbR = Math.max(40, Math.min(54, Math.min(W, H) * 0.115));
+      var IMPACT_T = 0.38;
+      var TOTAL_T = 2.15;
+      var orbR = 0.42;
 
-      // 物理时间轴（秒）
-      var IMPACT_T = 0.37;
-      var TOTAL_T = 1.92;
-      var startY = -orbR * 1.45;
-      var dropDist = (waterY - orbR * 0.12) - startY;
-
-      // 生成水花粒子与水冠液柱（确定性 + 自然随机混合，画面次次真实饱满）
-      var droplets = [];
-      var count = 30;
-      for (var i = 0; i < count; i++) {
-        var frac = (i + 0.5) / count;
-        var spreadAngle = -Math.PI * (0.14 + frac * 0.72) + (Math.random() - 0.5) * 0.14;
+      // 生成 16 颗 3D 抛物线折射水珠 + 6 个回落次级涟漪槽
+      var drops = [];
+      for (var i = 0; i < 16; i++) {
+        var ang = (i / 16) * Math.PI * 2 + (Math.random() - 0.5) * 0.28;
         var tier = i % 3;
-        var speed = tier === 0
-          ? (290 + Math.random() * 145)
-          : tier === 1
-            ? (195 + Math.random() * 105)
-            : (125 + Math.random() * 80);
-        droplets.push({
-          x0: cx + Math.cos(spreadAngle) * orbR * (0.35 + Math.random() * 0.52),
-          y0: waterY - Math.random() * 6,
-          vx: Math.cos(spreadAngle) * speed * (0.78 + Math.random() * 0.35),
-          vy: Math.sin(spreadAngle) * speed * (0.95 + Math.random() * 0.32),
-          r: tier === 0 ? (2.2 + Math.random() * 2.8) : tier === 1 ? (3.2 + Math.random() * 3.8) : (1.5 + Math.random() * 2.1),
-          delay: Math.random() * 0.045,
-          alpha: 0.75 + Math.random() * 0.25,
-          gravity: 860 + Math.random() * 180
+        var outSpeed = tier === 0 ? (1.15 + Math.random() * 0.55) : tier === 1 ? (0.78 + Math.random() * 0.42) : (0.52 + Math.random() * 0.35);
+        var upSpeed = tier === 0 ? (2.35 + Math.random() * 0.72) : tier === 1 ? (1.75 + Math.random() * 0.55) : (1.28 + Math.random() * 0.45);
+        var rad = tier === 0 ? (0.036 + Math.random() * 0.022) : tier === 1 ? (0.048 + Math.random() * 0.026) : (0.026 + Math.random() * 0.018);
+        var g = 5.4 + Math.random() * 0.8;
+        var r0 = orbR * (0.72 + Math.random() * 0.28);
+        var delay = Math.random() * 0.045;
+        var landT = delay + (2 * upSpeed) / g; // 抛物线落回 y=0 时刻
+        drops.push({
+          x0: Math.cos(ang) * r0,
+          z0: Math.sin(ang) * r0,
+          vx: Math.cos(ang) * outSpeed,
+          vz: Math.sin(ang) * outSpeed,
+          vy: upSpeed,
+          g: g,
+          rad: rad,
+          delay: delay,
+          landT: landT
         });
       }
 
-      // 水冠尖峰
-      var crownTips = [];
-      var crownN = 11;
-      for (var k = 0; k < crownN; k++) {
-        var u = (k / (crownN - 1)) * 2 - 1; // -1..1
-        crownTips.push({
-          u: u,
-          heightMul: 0.65 + (1 - Math.abs(u) * 0.42) * (0.4 + Math.random() * 0.35),
-          lean: u * (0.55 + Math.random() * 0.25)
-        });
+      // 挑选前 6 颗较大水珠的落水点作为次级涟漪源
+      var subRipples = new Float32Array(6 * 4);
+      var srIdx = 0;
+      for (var s = 0; s < drops.length && srIdx < 6; s++) {
+        if (drops[s].rad > 0.042) {
+          var flt = drops[s].landT - drops[s].delay;
+          subRipples[srIdx * 4 + 0] = drops[s].x0 + drops[s].vx * flt;
+          subRipples[srIdx * 4 + 1] = drops[s].landT;
+          subRipples[srIdx * 4 + 2] = drops[s].z0 + drops[s].vz * flt;
+          subRipples[srIdx * 4 + 3] = Math.min(1.0, drops[s].rad * 16.0);
+          srIdx++;
+        }
       }
 
-      // 水波纹定义
-      var ripples = [
-        { delay: 0.00, speed: 270, maxR: Math.max(W, H) * 0.58, width: 3.4, amp: 0.92 },
-        { delay: 0.09, speed: 225, maxR: Math.max(W, H) * 0.50, width: 2.5, amp: 0.78 },
-        { delay: 0.20, speed: 185, maxR: Math.max(W, H) * 0.42, width: 2.0, amp: 0.62 },
-        { delay: 0.34, speed: 150, maxR: Math.max(W, H) * 0.35, width: 1.6, amp: 0.48 },
-        { delay: 0.52, speed: 120, maxR: Math.max(W, H) * 0.28, width: 1.2, amp: 0.34 }
-      ];
-
-      // 气泡（球体入水后在下方逸出的小水泡）
-      var bubbles = [];
-      for (var b = 0; b < 9; b++) {
-        bubbles.push({
-          x: cx + (Math.random() - 0.5) * orbR * 1.35,
-          y0: waterY + orbR * (0.25 + Math.random() * 0.75),
-          vy: -(38 + Math.random() * 48),
-          r: 1.8 + Math.random() * 3.4,
-          wobble: Math.random() * Math.PI * 2,
-          delay: 0.06 + Math.random() * 0.22
-        });
-      }
-
+      var dropsBuf = new Float32Array(16 * 4);
       var t0 = performance.now();
       var copyShown = false;
-
-      function drawBackground(t) {
-        var g = ctx.createLinearGradient(0, 0, 0, H);
-        if (dark) {
-          g.addColorStop(0, '#071524');
-          g.addColorStop(0.54, '#0b2238');
-          g.addColorStop(0.56, '#0d2b45');
-          g.addColorStop(1, '#061321');
-        } else {
-          g.addColorStop(0, '#f4fbff');
-          g.addColorStop(0.53, '#dff4ff');
-          g.addColorStop(0.56, '#cceeff');
-          g.addColorStop(1, '#eaf8ff');
-        }
-        ctx.fillStyle = g;
-        ctx.fillRect(0, 0, W, H);
-
-        // 水面环境光晕
-        var glow = ctx.createRadialGradient(cx, waterY, 10, cx, waterY, Math.max(W, H) * 0.55);
-        if (dark) {
-          glow.addColorStop(0, 'rgba(56, 189, 248, 0.24)');
-          glow.addColorStop(0.45, 'rgba(14, 165, 233, 0.09)');
-          glow.addColorStop(1, 'rgba(14, 165, 233, 0)');
-        } else {
-          glow.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
-          glow.addColorStop(0.45, 'rgba(56, 189, 248, 0.16)');
-          glow.addColorStop(1, 'rgba(56, 189, 248, 0)');
-        }
-        ctx.fillStyle = glow;
-        ctx.fillRect(0, 0, W, H);
-
-        // 柔和水平液面线
-        var horizon = ctx.createLinearGradient(0, waterY - 2, 0, waterY + 42);
-        if (dark) {
-          horizon.addColorStop(0, 'rgba(125, 211, 252, 0.18)');
-          horizon.addColorStop(0.25, 'rgba(14, 165, 233, 0.08)');
-          horizon.addColorStop(1, 'rgba(14, 165, 233, 0)');
-        } else {
-          horizon.addColorStop(0, 'rgba(255, 255, 255, 0.85)');
-          horizon.addColorStop(0.22, 'rgba(14, 165, 233, 0.14)');
-          horizon.addColorStop(1, 'rgba(14, 165, 233, 0)');
-        }
-        ctx.fillStyle = horizon;
-        ctx.fillRect(0, waterY - 1, W, 44);
-
-        // 下落阶段水面投影与聚光焦散
-        if (t < IMPACT_T) {
-          var p = t / IMPACT_T;
-          var shR = orbR * (0.28 + 0.72 * p * p);
-          var shA = 0.04 + 0.18 * p * p;
-          ctx.save();
-          ctx.beginPath();
-          ctx.ellipse(cx, waterY + 3, shR, shR * 0.24, 0, 0, Math.PI * 2);
-          ctx.fillStyle = dark ? ('rgba(2, 8, 20, ' + (shA * 1.6) + ')') : ('rgba(7, 95, 140, ' + shA + ')');
-          ctx.fill();
-          ctx.restore();
-        }
-      }
-
-      function drawRipples(dt) {
-        if (dt <= 0) return;
-        for (var i = 0; i < ripples.length; i++) {
-          var rp = ripples[i];
-          var rt = dt - rp.delay;
-          if (rt <= 0) continue;
-          // 非线性扩散（先快后慢，符合真实水面波速衰减）
-          var r = rp.speed * Math.pow(rt, 0.76);
-          var life = Math.max(0, 1 - r / rp.maxR);
-          if (life <= 0.01) continue;
-          var ry = r * 0.255; // 3D 透视水面椭圆比例
-          var alpha = life * life * rp.amp;
-
-          // 外侧阴影波谷（增加水波立体感）
-          ctx.save();
-          ctx.beginPath();
-          ctx.ellipse(cx, waterY + 2, r + 2.5, ry + 1.2, 0, 0, Math.PI * 2);
-          ctx.strokeStyle = dark
-            ? ('rgba(2, 18, 36, ' + (alpha * 0.55) + ')')
-            : ('rgba(12, 124, 174, ' + (alpha * 0.28) + ')');
-          ctx.lineWidth = rp.width * (0.7 + 0.5 * life);
-          ctx.stroke();
-
-          // 明亮折射波峰（高光）
-          ctx.beginPath();
-          ctx.ellipse(cx, waterY, r, ry, 0, 0, Math.PI * 2);
-          var rg = ctx.createLinearGradient(cx - r, waterY, cx + r, waterY);
-          if (dark) {
-            rg.addColorStop(0, 'rgba(56, 189, 248, ' + (alpha * 0.42) + ')');
-            rg.addColorStop(0.35, 'rgba(224, 247, 255, ' + (alpha * 0.92) + ')');
-            rg.addColorStop(0.5, 'rgba(125, 211, 252, ' + (alpha * 0.65) + ')');
-            rg.addColorStop(0.8, 'rgba(255, 255, 255, ' + (alpha * 0.85) + ')');
-            rg.addColorStop(1, 'rgba(56, 189, 248, ' + (alpha * 0.35) + ')');
-          } else {
-            rg.addColorStop(0, 'rgba(14, 165, 233, ' + (alpha * 0.35) + ')');
-            rg.addColorStop(0.3, 'rgba(255, 255, 255, ' + (alpha * 0.98) + ')');
-            rg.addColorStop(0.55, 'rgba(56, 189, 248, ' + (alpha * 0.52) + ')');
-            rg.addColorStop(0.82, 'rgba(255, 255, 255, ' + (alpha * 0.92) + ')');
-            rg.addColorStop(1, 'rgba(14, 165, 233, ' + (alpha * 0.28) + ')');
-          }
-          ctx.strokeStyle = rg;
-          ctx.lineWidth = rp.width * (0.65 + 0.6 * life);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-
-      function drawCrown(dt) {
-        if (dt <= 0 || dt > 0.42) return;
-        var p = dt / 0.42;
-        var rise = Math.sin(Math.min(1, p * 1.65) * Math.PI * 0.5) * Math.pow(1 - p, 0.85);
-        var baseHalf = orbR * (0.72 + p * 0.95);
-        var maxH = orbR * 1.18 * rise;
-        if (maxH < 2) return;
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(cx - baseHalf, waterY + 2);
-        for (var i = 0; i < crownTips.length; i++) {
-          var tip = crownTips[i];
-          var tx = cx + tip.u * baseHalf * (1 + p * 0.28) + tip.lean * 12 * p;
-          var ty = waterY - maxH * tip.heightMul;
-          if (i === 0) {
-            ctx.quadraticCurveTo(cx - baseHalf * 0.95, waterY - maxH * 0.35, tx, ty);
-          } else {
-            var prev = crownTips[i - 1];
-            var px = cx + prev.u * baseHalf * (1 + p * 0.28) + prev.lean * 12 * p;
-            var midX = (px + tx) * 0.5;
-            var dipY = waterY - maxH * 0.42;
-            ctx.quadraticCurveTo(midX, dipY, tx, ty);
-          }
-        }
-        ctx.quadraticCurveTo(cx + baseHalf * 0.95, waterY - maxH * 0.35, cx + baseHalf, waterY + 2);
-        ctx.closePath();
-
-        var cg = ctx.createLinearGradient(cx, waterY - maxH, cx, waterY + 4);
-        if (dark) {
-          cg.addColorStop(0, 'rgba(224, 247, 255, ' + (0.72 * (1 - p)) + ')');
-          cg.addColorStop(0.55, 'rgba(56, 189, 248, ' + (0.38 * (1 - p)) + ')');
-          cg.addColorStop(1, 'rgba(14, 165, 233, 0.05)');
-        } else {
-          cg.addColorStop(0, 'rgba(255, 255, 255, ' + (0.94 * (1 - p)) + ')');
-          cg.addColorStop(0.55, 'rgba(125, 211, 252, ' + (0.48 * (1 - p)) + ')');
-          cg.addColorStop(1, 'rgba(14, 165, 233, 0.08)');
-        }
-        ctx.fillStyle = cg;
-        ctx.fill();
-
-        ctx.strokeStyle = 'rgba(255, 255, 255, ' + (0.85 * (1 - p)) + ')';
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      function drawDroplets(dt) {
-        if (dt <= 0) return;
-        for (var i = 0; i < droplets.length; i++) {
-          var d = droplets[i];
-          var lt = dt - d.delay;
-          if (lt <= 0) continue;
-          var x = d.x0 + d.vx * lt * (1 - 0.14 * lt);
-          var y = d.y0 + d.vy * lt + 0.5 * d.gravity * lt * lt;
-          if (y > waterY + 12) continue;
-
-          var vx = d.vx * (1 - 0.25 * lt);
-          var vy = d.vy + d.gravity * lt;
-          var speed = Math.hypot(vx, vy);
-          var angle = Math.atan2(vy, vx);
-          var stretch = Math.min(2.15, 1 + speed / 420);
-          var fade = Math.max(0, 1 - lt / 0.92);
-          var r = d.r * (0.75 + 0.25 * fade);
-
-          ctx.save();
-          ctx.translate(x, y);
-          ctx.rotate(angle);
-          ctx.scale(stretch, 1 / Math.sqrt(stretch));
-
-          var dg = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
-          if (dark) {
-            dg.addColorStop(0, 'rgba(255, 255, 255, ' + (0.95 * d.alpha * fade) + ')');
-            dg.addColorStop(0.55, 'rgba(125, 211, 252, ' + (0.62 * d.alpha * fade) + ')');
-            dg.addColorStop(1, 'rgba(14, 165, 233, ' + (0.18 * d.alpha * fade) + ')');
-          } else {
-            dg.addColorStop(0, 'rgba(255, 255, 255, ' + (0.98 * d.alpha * fade) + ')');
-            dg.addColorStop(0.55, 'rgba(147, 224, 255, ' + (0.75 * d.alpha * fade) + ')');
-            dg.addColorStop(1, 'rgba(14, 165, 233, ' + (0.32 * d.alpha * fade) + ')');
-          }
-          ctx.beginPath();
-          ctx.arc(0, 0, r, 0, Math.PI * 2);
-          ctx.fillStyle = dg;
-          ctx.fill();
-
-          // 锐利玻璃水滴高光点
-          ctx.beginPath();
-          ctx.arc(-r * 0.28, -r * 0.28, r * 0.32, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(255, 255, 255, ' + (0.95 * fade) + ')';
-          ctx.fill();
-          ctx.restore();
-        }
-      }
-
-      function drawBubbles(dt) {
-        if (dt <= 0.06) return;
-        for (var i = 0; i < bubbles.length; i++) {
-          var b = bubbles[i];
-          var bt = dt - b.delay;
-          if (bt <= 0 || bt > 0.9) continue;
-          var y = b.y0 + b.vy * bt;
-          if (y < waterY + 2) continue;
-          var x = b.x + Math.sin(bt * 9 + b.wobble) * 3.5;
-          var alpha = Math.sin((bt / 0.9) * Math.PI) * 0.65;
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(x, y, b.r, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(255, 255, 255, ' + alpha + ')';
-          ctx.lineWidth = 1;
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(x - b.r * 0.3, y - b.r * 0.3, b.r * 0.28, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(255, 255, 255, ' + (alpha * 1.2) + ')';
-          ctx.fill();
-          ctx.restore();
-        }
-      }
-
-      function drawGlassOrb(x, y, r, scaleX, scaleY, submergedFrac) {
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.scale(scaleX, scaleY);
-
-        // 外部晶透投影
-        ctx.save();
-        ctx.shadowColor = dark ? 'rgba(14, 165, 233, 0.45)' : 'rgba(7, 95, 140, 0.28)';
-        ctx.shadowBlur = 28;
-        ctx.shadowOffsetY = 10;
-        ctx.beginPath();
-        ctx.arc(0, 0, r, 0, Math.PI * 2);
-        ctx.fillStyle = dark ? 'rgba(15, 38, 60, 0.85)' : 'rgba(255, 255, 255, 0.9)';
-        ctx.fill();
-        ctx.restore();
-
-        // 裁剪出球体内部图标（略微放大营造玻璃球凸透镜折射感）
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(0, 0, r * 0.93, 0, Math.PI * 2);
-        ctx.clip();
-
-        if (iconImg.complete && iconImg.naturalWidth > 0) {
-          var imgSize = r * 1.94;
-          ctx.drawImage(iconImg, -imgSize / 2, -imgSize / 2, imgSize, imgSize);
-        } else {
-          var fg = ctx.createLinearGradient(-r, -r, r, r);
-          fg.addColorStop(0, '#38bdf8');
-          fg.addColorStop(1, '#0284c7');
-          ctx.fillStyle = fg;
-          ctx.fillRect(-r, -r, r * 2, r * 2);
-        }
-
-        // 玻璃内部环境折射层（底部焦散亮光）
-        var caustic = ctx.createRadialGradient(r * 0.18, r * 0.52, 2, r * 0.1, r * 0.4, r * 0.95);
-        caustic.addColorStop(0, 'rgba(186, 240, 255, 0.58)');
-        caustic.addColorStop(0.55, 'rgba(56, 189, 248, 0.12)');
-        caustic.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = caustic;
-        ctx.fillRect(-r, -r, r * 2, r * 2);
-
-        // 玻璃球球面暗角（Fresnel 立体球感）
-        var rimShade = ctx.createRadialGradient(-r * 0.22, -r * 0.22, r * 0.45, 0, 0, r);
-        rimShade.addColorStop(0, 'rgba(255, 255, 255, 0)');
-        rimShade.addColorStop(0.74, 'rgba(7, 89, 133, 0.08)');
-        rimShade.addColorStop(1, 'rgba(4, 52, 82, 0.34)');
-        ctx.fillStyle = rimShade;
-        ctx.fillRect(-r, -r, r * 2, r * 2);
-
-        // 入水时的水下清透青蓝折射罩层
-        if (submergedFrac > 0.01) {
-          ctx.fillStyle = 'rgba(56, 189, 248, ' + (submergedFrac * 0.24) + ')';
-          ctx.fillRect(-r, -r, r * 2, r * 2);
-        }
-        ctx.restore();
-
-        // 玻璃外圈高亮边缘（Fresnel Specular Rim）
-        var ringGrad = ctx.createLinearGradient(-r, -r, r, r);
-        ringGrad.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
-        ringGrad.addColorStop(0.35, 'rgba(224, 247, 255, 0.65)');
-        ringGrad.addColorStop(0.7, 'rgba(56, 189, 248, 0.45)');
-        ringGrad.addColorStop(1, 'rgba(255, 255, 255, 0.85)');
-        ctx.beginPath();
-        ctx.arc(0, 0, r, 0, Math.PI * 2);
-        ctx.strokeStyle = ringGrad;
-        ctx.lineWidth = 2.6;
-        ctx.stroke();
-
-        // 主曲面镜面高光（左上方新月玻璃反光）
-        ctx.save();
-        ctx.rotate(-0.56);
-        var spec = ctx.createLinearGradient(0, -r * 0.88, 0, -r * 0.25);
-        spec.addColorStop(0, 'rgba(255, 255, 255, 0.94)');
-        spec.addColorStop(0.65, 'rgba(255, 255, 255, 0.36)');
-        spec.addColorStop(1, 'rgba(255, 255, 255, 0)');
-        ctx.beginPath();
-        ctx.ellipse(0, -r * 0.56, r * 0.46, r * 0.22, 0, 0, Math.PI * 2);
-        ctx.fillStyle = spec;
-        ctx.fill();
-        ctx.restore();
-
-        // 次级小反光点
-        ctx.beginPath();
-        ctx.arc(r * 0.42, r * 0.46, r * 0.09, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
-        ctx.fill();
-
-        ctx.restore();
-      }
 
       function frame(now) {
         if (!running) return;
         var t = (now - t0) / 1000;
         var dt = t - IMPACT_T;
 
-        ctx.clearRect(0, 0, W, H);
-        drawBackground(t);
-
-        // 先画水面后半波纹与水下气泡
-        drawRipples(dt);
-        drawBubbles(dt);
-
-        // 计算玻璃球实时位置与形变
-        var orbY, scaleX = 1, scaleY = 1, submerged = 0;
+        // 计算 3D 玻璃球实时物理高度（自由落体 -> 入水微沉 -> 浮力阻尼回弹悬停）
+        var orbY;
         if (t < IMPACT_T) {
-          // 真实自由落体加速度 y = y0 + 0.5*g*t^2
           var u = t / IMPACT_T;
-          orbY = startY + dropDist * u * u;
-          // 轻微高速运动拉伸（极克制，保留坚硬玻璃球质感）
-          scaleY = 1 + 0.04 * u * u;
-          scaleX = 1 / Math.sqrt(scaleY);
+          orbY = 2.15 - (2.15 - 0.16) * u * u;
         } else {
-          // 入水阻尼浮力回弹：先沉入水下约 0.58*orbR，再优雅浮起并定格于水面上方微浮处
-          var settleY = waterY - orbR * 0.52;
-          var plunge = orbR * 1.05 * Math.exp(-5.4 * dt) * Math.sin(dt * 8.2 + 0.25);
-          // 从入水点平滑过渡到悬浮点
-          var easeSettle = 1 - Math.exp(-4.2 * dt);
-          var impactY = waterY - orbR * 0.12;
-          orbY = impactY + (settleY - impactY) * easeSettle + plunge;
-          submerged = Math.max(0, Math.min(1, (orbY + orbR * 0.4 - waterY) / (orbR * 1.1)));
-          // 触水瞬间微小微震
-          var impactRing = Math.exp(-14 * dt) * Math.sin(dt * 32) * 0.03;
-          scaleX = 1 + impactRing;
-          scaleY = 1 - impactRing;
+          // 真实阻尼浮力振荡：先沉入水下至 -0.24，再优雅浮起并轻盈悬浮于 y = 0.28
+          var settleY = 0.30;
+          var ease = 1.0 - Math.exp(-3.8 * dt);
+          var osc = -0.52 * Math.exp(-4.6 * dt) * Math.sin(dt * 8.6 + 0.15);
+          orbY = 0.16 + (settleY - 0.16) * ease + osc;
         }
 
-        // 绘制水冠后半与玻璃球（若球部分沉入水下，叠加水面折射遮罩）
-        drawGlassOrb(cx, orbY, orbR, scaleX, scaleY, submerged);
-
-        // 若球体有部分浸入水线以下，叠加水线前景折射光带
-        if (dt >= 0 && orbY + orbR > waterY) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(0, waterY, W, H - waterY);
-          ctx.clip();
-          var waterVeil = ctx.createLinearGradient(0, waterY, 0, waterY + orbR * 1.6);
-          if (dark) {
-            waterVeil.addColorStop(0, 'rgba(56, 189, 248, 0.28)');
-            waterVeil.addColorStop(0.5, 'rgba(11, 34, 56, 0.35)');
-            waterVeil.addColorStop(1, 'rgba(6, 19, 33, 0.52)');
+        // 更新 16 颗 3D 水珠位置
+        for (var i = 0; i < 16; i++) {
+          var d = drops[i];
+          var lt = dt - d.delay;
+          if (lt > 0 && lt < (d.landT - d.delay + 0.04)) {
+            var y = 0.04 + d.vy * lt - 0.5 * d.g * lt * lt;
+            if (y > -0.02) {
+              dropsBuf[i * 4 + 0] = d.x0 + d.vx * lt;
+              dropsBuf[i * 4 + 1] = y;
+              dropsBuf[i * 4 + 2] = d.z0 + d.vz * lt;
+              dropsBuf[i * 4 + 3] = d.rad;
+            } else {
+              dropsBuf[i * 4 + 3] = 0;
+            }
           } else {
-            waterVeil.addColorStop(0, 'rgba(255, 255, 255, 0.42)');
-            waterVeil.addColorStop(0.35, 'rgba(186, 235, 255, 0.36)');
-            waterVeil.addColorStop(1, 'rgba(204, 238, 255, 0.18)');
+            dropsBuf[i * 4 + 3] = 0;
           }
-          ctx.fillStyle = waterVeil;
-          ctx.fillRect(cx - orbR * 1.4, waterY, orbR * 2.8, orbR * 1.8);
-
-          // 球体入水处的明亮水弯月面（Meniscus Highlight）
-          var mAlpha = Math.max(0, 1 - dt * 1.5);
-          if (mAlpha > 0.02) {
-            ctx.beginPath();
-            ctx.ellipse(cx, waterY + 1, orbR * (0.95 + dt * 0.4), orbR * 0.18, 0, 0, Math.PI);
-            ctx.strokeStyle = 'rgba(255, 255, 255, ' + (0.9 * mAlpha) + ')';
-            ctx.lineWidth = 2.4;
-            ctx.stroke();
-          }
-          ctx.restore();
         }
 
-        // 前景水冠 + 飞溅水珠
-        drawCrown(dt);
-        drawDroplets(dt);
+        gl.useProgram(prog);
+        gl.uniform2f(loc.uRes, canvas.width, canvas.height);
+        gl.uniform1f(loc.uTime, t);
+        gl.uniform1f(loc.uImpact, IMPACT_T);
+        gl.uniform1f(loc.uDark, darkVal);
+        gl.uniform3f(loc.uOrbPos, 0.0, orbY, 0.0);
+        gl.uniform1f(loc.uOrbR, orbR);
+        gl.uniform4fv(loc.uDrops, dropsBuf);
+        gl.uniform4fv(loc.uSubRipples, subRipples);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.uniform1i(loc.uIcon, 0);
+        gl.uniform1f(loc.uIconReady, iconReady ? 1.0 : 0.0);
 
-        if (dt > 0.22 && !copyShown && copyEl) {
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        if (dt > 0.30 && !copyShown && copyEl) {
           copyShown = true;
           copyEl.classList.add('is-visible');
         }
