@@ -51,6 +51,10 @@
 
   <div class="banner warn" id="warnBanner">当前浏览器无法使用 localStorage，数据仅本次会话有效，请及时在「车辆」页导出备份。</div>
   <div class="banner" id="pwaHint"></div>
+  <div class="update-banner" id="updateBanner">
+    <span>✨ 发现新版本已就绪</span>
+    <button class="btn btn-primary btn-xs" id="applyUpdateBtn" type="button">立即刷新</button>
+  </div>
 
   <!-- ==================== TAB 1: 首页仪表盘 ==================== -->
   <main class="tab-view is-active" id="view-home" data-tab="home">
@@ -231,7 +235,8 @@
           历史充电曲线叠加对比
         </div>
       </div>
-      <p class="card-sub">按时间轴叠加历次充电功率曲线（W），直观看出恒流变短或浮充功耗升高</p>
+      <p class="card-sub">轻点曲线图可查看某时刻功率对比；点下方图例可开关单条曲线</p>
+      <div class="chart-detail-bar" id="overlayDetailBar"></div>
       <div class="chart-box" id="overlayCurvesChart"></div>
       <div class="legend-row" id="overlayCurvesLegend"></div>
     </section>
@@ -244,6 +249,8 @@
           每次充电续航趋势
         </div>
       </div>
+      <p class="card-sub">轻点任意柱子查看该轮详情；浅放补电已标注区分</p>
+      <div class="chart-detail-bar" id="rangeDetailBar"></div>
       <div class="chart-box" id="rangeTrendChart"></div>
     </section>
 
@@ -255,6 +262,8 @@
           充入电量 (Wh) 与电耗 (Wh/km)
         </div>
       </div>
+      <p class="card-sub">轻点柱子查看充入电量、时长与单位电耗</p>
+      <div class="chart-detail-bar" id="energyDetailBar"></div>
       <div class="chart-box" id="energyTrendChart"></div>
     </section>
   </section>
@@ -439,6 +448,24 @@
     </div>
     <div id="settleSummaryBox" class="agent-card" style="margin-bottom:14px"></div>
     <div class="field">
+      <label>充电前大概剩多少电？（帮智能体区分满放与顺手补电）</label>
+      <div class="chip-select-row" id="settleDepthRow">
+        <button class="tag-pill is-active" type="button" data-depth="auto">自动判断</button>
+        <button class="tag-pill" type="button" data-depth="empty">基本耗尽</button>
+        <button class="tag-pill" type="button" data-depth="half">还剩约一半</button>
+        <button class="tag-pill" type="button" data-depth="topup">顺手补电</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>本轮路况/环境标签（选填，可多选）</label>
+      <div class="chip-select-row" id="settleTagsRow">
+        <button class="tag-pill" type="button" data-env="冬季低温">❄️ 冬季低温</button>
+        <button class="tag-pill" type="button" data-env="载人">👥 载人</button>
+        <button class="tag-pill" type="button" data-env="雨天">🌧️ 雨天</button>
+        <button class="tag-pill" type="button" data-env="顶风">💨 顶风/爬坡</button>
+      </div>
+    </div>
+    <div class="field">
       <label for="settleNote">充电备注（选填）</label>
       <input type="text" id="settleNote" maxlength="40" placeholder="例如：楼下充电桩充满 / 急用提前拔枪">
     </div>
@@ -521,7 +548,7 @@
     <div id="routesEditList" class="item-list" style="margin-bottom:14px"></div>
     <div class="form-grid">
       <div class="field">
-        <label for="newRouteLabel">新路线名称</label>
+        <label for="newRouteLabel" id="routeFormLabel">新路线名称</label>
         <input type="text" id="newRouteLabel" maxlength="16" placeholder="例：去图书馆">
       </div>
       <div class="field">
@@ -530,8 +557,46 @@
       </div>
     </div>
     <div class="sheet-actions">
+      <button class="btn btn-ghost btn-sm hidden" id="cancelRouteEditBtn" type="button">取消编辑</button>
       <button class="btn btn-soft" id="addRouteBtn" type="button">+ 添加路线</button>
       <button class="btn btn-primary" type="button" data-close="routesModal">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 弹窗 5：编辑充电记录备注与标签 ==================== -->
+<div class="modal-backdrop" id="chargeEditModal">
+  <div class="modal-sheet" role="dialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <h3>编辑充电记录</h3>
+      <button class="sheet-close" type="button" data-close="chargeEditModal">&times;</button>
+    </div>
+    <div class="field">
+      <label>充电前剩余电量</label>
+      <div class="chip-select-row" id="editChargeDepthRow">
+        <button class="tag-pill" type="button" data-depth="auto">自动判断</button>
+        <button class="tag-pill" type="button" data-depth="empty">基本耗尽</button>
+        <button class="tag-pill" type="button" data-depth="half">还剩约一半</button>
+        <button class="tag-pill" type="button" data-depth="topup">顺手补电</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>环境标签（选填）</label>
+      <div class="chip-select-row" id="editChargeTagsRow">
+        <button class="tag-pill" type="button" data-env="冬季低温">❄️ 冬季低温</button>
+        <button class="tag-pill" type="button" data-env="载人">👥 载人</button>
+        <button class="tag-pill" type="button" data-env="雨天">🌧️ 雨天</button>
+        <button class="tag-pill" type="button" data-env="顶风">💨 顶风/爬坡</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="editChargeNote">充电备注</label>
+      <input type="text" id="editChargeNote" maxlength="40" placeholder="选填">
+    </div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" type="button" data-close="chargeEditModal">取消</button>
+      <button class="btn btn-primary" id="saveChargeEditBtn" type="button">保存修改</button>
     </div>
   </div>
 </div>
@@ -570,7 +635,36 @@
   var okProto = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
   if ('serviceWorker' in navigator && okProto) {
     window.addEventListener('load', function () {
-      navigator.serviceWorker.register('./sw.js').catch(function () {});
+      var pendingWorker = null;
+      var showUpdate = function (sw) {
+        pendingWorker = sw;
+        var banner = document.getElementById('updateBanner');
+        if (banner) banner.classList.add('show');
+      };
+      var applyBtn = document.getElementById('applyUpdateBtn');
+      if (applyBtn) {
+        applyBtn.addEventListener('click', function () {
+          if (pendingWorker) pendingWorker.postMessage({ type: 'SKIP_WAITING' });
+          else location.reload();
+        });
+      }
+      navigator.serviceWorker.addEventListener('controllerchange', function () {
+        if (window.__swReloading) return;
+        window.__swReloading = true;
+        location.reload();
+      });
+      navigator.serviceWorker.register('./sw.js').then(function (reg) {
+        if (reg.waiting) showUpdate(reg.waiting);
+        reg.addEventListener('updatefound', function () {
+          var nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', function () {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              showUpdate(nw);
+            }
+          });
+        });
+      }).catch(function () {});
     });
   }
 })();
