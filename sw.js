@@ -1,6 +1,6 @@
-/* 电瓶车续航记录本 v3 - Service Worker
-   策略：网络优先回退缓存（确保 GitHub Pages 升级后手机能及时获取新版），离线时完整可用 */
-var CACHE = 'scooter-range-v7';
+/* 电瓶车续航记录本 v3.1 - Service Worker
+   策略：网络优先回退缓存，后台更新就绪后提示一键刷新，离线时完整可用 */
+var CACHE = 'scooter-range-v8';
 var ASSETS = [
   './',
   './index.html',
@@ -16,6 +16,12 @@ var ASSETS = [
   './icons/icon-maskable-192.png',
   './icons/icon-maskable-512.png'
 ];
+
+self.addEventListener('message', function (event) {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
 
 self.addEventListener('install', function (event) {
   event.waitUntil(
