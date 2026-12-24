@@ -369,46 +369,66 @@
     var plotW = Math.max(20, xRight - bestX);
     var plotH = Math.max(20, bestYBot - yTop);
 
-    // 提取曲线像素（按每列找最强青/蓝/绿色曲线中心）
-    var colVals = new Float32Array(plotW);
-    var colHas = new Uint8Array(plotW);
-    var firstValid = -1, lastValid = -1;
+    // 提取曲线像素（Pass 1: 高精度青绿曲线；若覆蓋不足则 Pass 2: 通用高饱和度多色曲线兜底）
+    function scanCurve(mode) {
+      var vals = new Float32Array(plotW);
+      var has = new Uint8Array(plotW);
+      var first = -1, last = -1, hitCols = 0;
 
-    for (var cx = 0; cx < plotW; cx++) {
-      var px = bestX + cx;
-      var bestBandW = 0, bestBandY = 0;
-      var curW = 0, curY = 0;
+      for (var cx = 0; cx < plotW; cx++) {
+        var px = bestX + cx;
+        var bestBandW = 0, bestBandY = 0;
+        var curW = 0, curY = 0;
 
-      for (var py = Math.max(0, yTop - 10); py <= Math.min(H - 1, bestYBot + 5); py++) {
-        var idxC = (py * W + px) * 4;
-        var r = rgba[idxC], g = rgba[idxC + 1], b = rgba[idxC + 2];
-        var chroma = Math.max(g, b) - r;
-        var isCurve = chroma > 40 && g > 105 && (b > 80 || g > 180) && (r < 195);
-        if (isCurve) {
-          var wt = chroma * chroma;
-          curW += wt;
-          curY += py * wt;
-        } else {
-          if (curW > bestBandW) { bestBandW = curW; bestBandY = curY / curW; }
-          curW = 0; curY = 0;
+        for (var py = Math.max(0, yTop - 10); py <= Math.min(H - 1, bestYBot + 5); py++) {
+          var idxC = (py * W + px) * 4;
+          var r = rgba[idxC], g = rgba[idxC + 1], b = rgba[idxC + 2];
+          var isCurve = false, wt = 0;
+          if (mode === 'cyan') {
+            var chroma = Math.max(g, b) - r;
+            isCurve = chroma > 40 && g > 105 && (b > 80 || g > 180) && (r < 195);
+            wt = chroma * chroma;
+          } else {
+            var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+            var sat = mx - mn;
+            isCurve = sat > 52 && mx > 90;
+            wt = sat * sat;
+          }
+          if (isCurve) {
+            curW += wt;
+            curY += py * wt;
+          } else {
+            if (curW > bestBandW) { bestBandW = curW; bestBandY = curY / curW; }
+            curW = 0; curY = 0;
+          }
+        }
+        if (curW > bestBandW) { bestBandW = curW; bestBandY = curY / curW; }
+
+        if (bestBandW > 2200) {
+          var normP = (bestYBot - bestBandY) / plotH;
+          vals[cx] = Math.max(0, Math.min(1.06, normP));
+          has[cx] = 1;
+          hitCols++;
+          if (first === -1) first = cx;
+          last = cx;
         }
       }
-      if (curW > bestBandW) { bestBandW = curW; bestBandY = curY / curW; }
-
-      if (bestBandW > 2200) {
-        var normP = (bestYBot - bestBandY) / plotH;
-        colVals[cx] = Math.max(0, Math.min(1.06, normP));
-        colHas[cx] = 1;
-        if (firstValid === -1) firstValid = cx;
-        lastValid = cx;
-      }
+      return { colVals: vals, colHas: has, firstValid: first, lastValid: last, hitCols: hitCols };
     }
+
+    var scan = scanCurve('cyan');
+    if (scan.hitCols < Math.max(18, plotW * 0.14)) {
+      var fallbackScan = scanCurve('any');
+      if (fallbackScan.hitCols > scan.hitCols) scan = fallbackScan;
+    }
+    var colVals = scan.colVals, colHas = scan.colHas;
+    var firstValid = scan.firstValid, lastValid = scan.lastValid;
 
     // 有效曲线起止范围
     if (firstValid === -1 || lastValid - firstValid < 10) {
       return {
         ok: false,
-        reason: '未在图片中检测到清晰的青/蓝色充电功率曲线，请确认上传的是充电桩功率曲线截图。',
+        reason: '未在图片中检测到清晰的彩色充电功率曲线，请确认上传的是充电桩功率曲线截图。',
         canvasW: W,
         canvasH: H,
         box: { xLeft: bestX, xRight: xRight, yTop: yTop, yBottom: bestYBot }
@@ -695,23 +715,46 @@
    */
   function generateAgentReport(metrics, context) {
     var ctx = context || {};
-    var vehicle = ctx.vehicle || { chemistry: 'lead_acid', voltage: 48, capacityAh: 20, ratedRangeKm: 45 };
+    var vehicle = ctx.vehicle || { chemistry: 'lead_acid', voltage: 48, capacityAh: 20, ratedRangeKm: 45, chargerEff: 0.85 };
     var prevKm = Number(ctx.prevCycleKm) || 0;
+    var chargeDepth = ctx.chargeDepth || 'auto'; // 'empty' | 'half' | 'topup' | 'auto'
+    var envTags = Array.isArray(ctx.envTags) ? ctx.envTags : [];
     var history = Array.isArray(ctx.chargeHistory) ? ctx.chargeHistory : [];
     var chemName = vehicle.chemistry === 'lithium' ? '锂电池' : (vehicle.chemistry === 'graphene' ? '石墨烯电池' : '铅酸电池');
+    var usableNomWh = metrics.nomWh * (vehicle.chemistry === 'lithium' ? 0.88 : 0.82);
 
-    // 1. 计算历史加权满电续航（近期权重更高）
-    var validRanges = history.filter(function (h) { return h.sum > 2; });
+    // 0. 判定本次是否为「浅放补电」（防止半电充一点就拉低满电续航预测！）
+    var dodRatio = usableNomWh > 0 ? Math.min(1.0, Math.max(0.12, metrics.netWh / usableNomWh)) : 0.8;
+    var isShallowTopup = chargeDepth === 'topup' || chargeDepth === 'half'
+      || (chargeDepth === 'auto' && dodRatio < 0.62 && (prevKm <= 0 || prevKm < (vehicle.ratedRangeKm || 45) * 0.62));
+
+    // 1. 计算历史加权满电续航（自动跳过或折算浅放补电，避免半途补电污染均值）
+    var fullRefRanges = [];
+    history.forEach(function (h) {
+      if (!(h.sum > 2)) return;
+      var hCurve = h.curve;
+      var hDepth = h.depth || 'auto';
+      var hDod = (hCurve && hCurve.metrics && usableNomWh > 0)
+        ? Math.min(1.0, Math.max(0.18, hCurve.metrics.netWh / usableNomWh))
+        : null;
+      var hShallow = hDepth === 'topup' || hDepth === 'half' || (hDepth === 'auto' && hDod != null && hDod < 0.62);
+      if (hShallow && hDod != null) {
+        // 用实际补能比例反推等价满电续航，并限制合理上下界
+        var implied = h.sum / Math.max(0.25, hDod);
+        if (implied >= 12 && implied <= 150) fullRefRanges.push({ val: implied, weightMul: 0.55 });
+      } else if (!hShallow) {
+        var comp = (hCurve && hCurve.metrics && hCurve.metrics.completeness) ? hCurve.metrics.completeness : 1.0;
+        fullRefRanges.push({ val: h.sum / Math.max(0.55, comp), weightMul: 1.0 });
+      }
+    });
+
     var weightedRange = null;
-    if (validRanges.length) {
+    if (fullRefRanges.length) {
       var wSum = 0, vSum = 0;
-      validRanges.forEach(function (h, idx) {
-        // 如果历史记录有曲线且标注了未充满，折算回等价满电续航
-        var comp = (h.curve && h.curve.metrics && h.curve.metrics.completeness) ? h.curve.metrics.completeness : 1.0;
-        var fullEq = h.sum / Math.max(0.55, comp);
-        var w = Math.pow(1.28, idx); // 越近权重越高
+      fullRefRanges.forEach(function (item, idx) {
+        var w = Math.pow(1.25, idx) * item.weightMul;
         wSum += w;
-        vSum += fullEq * w;
+        vSum += item.val * w;
       });
       weightedRange = vSum / wSum;
     }
@@ -719,9 +762,15 @@
     // 2. 本次对应上一轮实际能耗分析
     var whPerKm = null;
     var kmPerKwh = null;
+    var impliedFullFromWh = null;
     if (prevKm >= 1 && metrics.acWh >= 30) {
       whPerKm = Math.round((metrics.acWh / prevKm) * 10) / 10;
       kmPerKwh = Math.round((prevKm / (metrics.acWh / 1000)) * 10) / 10;
+      // 用可用电量 ÷ 净电耗反推满电续航（即使只骑了 11km 补了 44% 电，也能科学推算满电续航！）
+      var netWhPerKm = metrics.netWh / prevKm;
+      if (netWhPerKm >= 6 && netWhPerKm <= 70) {
+        impliedFullFromWh = Math.min(140, Math.max(12, usableNomWh / netWhPerKm));
+      }
     }
 
     // 历史平均能耗
@@ -735,30 +784,28 @@
       ? histWhPerKm.reduce(function (a, b) { return a + b; }, 0) / histWhPerKm.length
       : null;
 
-    // 3. 推测刚充满的这一轮预计续航
-    var baseFullRange = weightedRange || vehicle.ratedRangeKm || 42;
-    // 若本次充满且净充入电量明显高于或低于近期平均满电充入量，进行微调（幅度限制在 ±15% 避免误判半电起充）
-    var predictedRange = baseFullRange * metrics.completeness;
-    if (whPerKm && whPerKm > 8 && whPerKm < 75 && metrics.chargeStatus === 'full') {
-      // 结合本轮实际充入能力做轻微修正
-      var estByEnergy = (metrics.nomWh * 0.85) / (whPerKm * (vehicle.chargerEff || 0.85));
-      if (isFinite(estByEnergy) && estByEnergy > 10 && estByEnergy < 160) {
-        predictedRange = predictedRange * 0.78 + estByEnergy * 0.22;
-      }
+    // 3. 推测刚充满的这一轮预计续航（结合历史满电均值、能耗反推与标称续航，不被浅放误导）
+    var rated = vehicle.ratedRangeKm || 45;
+    var baseFullRange = weightedRange != null ? weightedRange : rated;
+    if (impliedFullFromWh != null) {
+      // 有历史满电记录时 65/35 融合；没有历史满电记录时与标称续航 55/45 融合防止单次极端值漂移
+      baseFullRange = weightedRange != null
+        ? (weightedRange * 0.65 + impliedFullFromWh * 0.35)
+        : (rated * 0.45 + impliedFullFromWh * 0.55);
     }
-    predictedRange = Math.round(Math.max(5, predictedRange) * 10) / 10;
+
+    var predictedRange = baseFullRange * metrics.completeness;
+    predictedRange = Math.round(Math.max(8, predictedRange) * 10) / 10;
     var margin = Math.max(2.5, Math.round(predictedRange * 0.1 * 10) / 10);
-    var rangeLow = Math.max(3, Math.round((predictedRange - margin) * 10) / 10);
+    var rangeLow = Math.max(5, Math.round((predictedRange - margin) * 10) / 10);
     var rangeHigh = Math.round((predictedRange + margin) * 10) / 10;
 
     // 4. 电瓶健康度四维打分（0~100）
-    // 维度 A：三段式曲线形态健康度
     var curveScore = 92;
-    if (metrics.chargeStatus === 'partial_cutoff') curveScore = 76; // 提前断电不代表电瓶坏，但无法完整评估浮充
+    if (metrics.chargeStatus === 'partial_cutoff') curveScore = 76;
     else if (metrics.chargeStatus === 'full') curveScore = 95;
     if (metrics.midDipCount >= 2 && !metrics.dipBeforeFloat) curveScore -= 12;
 
-    // 维度 B：浮充功耗稳态（铅酸/石墨烯重点指标：25~45W 健康，>52W 需警惕失水鼓包）
     var floatScore = 90;
     if (vehicle.chemistry !== 'lithium') {
       if (metrics.floatMin >= 10) {
@@ -767,24 +814,22 @@
         else if (metrics.floatAvgW <= 68) floatScore = 68;
         else floatScore = 52;
       } else if (metrics.chargeStatus === 'partial_cutoff') {
-        floatScore = 82; // 未进入浮充，给中性偏高分
+        floatScore = 82;
       }
     }
 
-    // 维度 C：容量/充入深度表现
     var capScore = 88;
     if (metrics.chargeStatus === 'full') {
       if (metrics.capacityRatio >= 0.55 && metrics.capacityRatio <= 1.05) capScore = 94;
-      else if (metrics.capacityRatio > 1.05) capScore = 78; // 充入超过标称较多，可能发热损耗偏大
-      else if (metrics.capacityRatio < 0.35) capScore = 84; // 浅放浅充（其实对铅酸寿命友好）
+      else if (metrics.capacityRatio > 1.05) capScore = 78;
+      else if (metrics.capacityRatio < 0.35) capScore = 86; // 浅放勤充很护电池
     }
 
-    // 维度 D：历史续航衰减趋势（对比最早两轮与最近两轮）
     var trendScore = 90;
     var trendDeltaPct = null;
-    if (validRanges.length >= 4) {
-      var earlyAvg = (validRanges[0].sum + validRanges[1].sum) / 2;
-      var recentAvg = (validRanges[validRanges.length - 1].sum + validRanges[validRanges.length - 2].sum) / 2;
+    if (fullRefRanges.length >= 4) {
+      var earlyAvg = (fullRefRanges[0].val + fullRefRanges[1].val) / 2;
+      var recentAvg = (fullRefRanges[fullRefRanges.length - 1].val + fullRefRanges[fullRefRanges.length - 2].val) / 2;
       trendDeltaPct = Math.round(((recentAvg - earlyAvg) / Math.max(1, earlyAvg)) * 100);
       if (trendDeltaPct >= -5) trendScore = 95;
       else if (trendDeltaPct >= -12) trendScore = 84;
@@ -798,8 +843,9 @@
     // 5. 生成清晰、有温度的智能体结构化洞察
     var statusTag, headline;
     if (metrics.chargeStatus === 'full') {
-      statusTag = '完整充满';
-      headline = '本次完成标准' + (vehicle.chemistry === 'lithium' ? '两段式' : '三段式') + '满充，净充入约 ' + metrics.netWh + ' Wh，预计本轮可骑 ' + predictedRange + ' km。';
+      statusTag = isShallowTopup ? '浅放充满' : '完整充满';
+      headline = '本次完成标准' + (vehicle.chemistry === 'lithium' ? '两段式' : '三段式') + (isShallowTopup ? '浅放满充' : '满充')
+        + '，净补能约 ' + metrics.netWh + ' Wh（占可用容量 ~' + Math.round(dodRatio * 100) + '%），预计本轮满电可骑 ' + predictedRange + ' km。';
     } else if (metrics.chargeStatus === 'nearly_full') {
       statusTag = '接近充满';
       headline = '本次已进入降流尾段（约 ' + Math.round(metrics.completeness * 100) + '% 电量），预计本轮可骑 ' + predictedRange + ' km。';
@@ -809,18 +855,16 @@
     }
 
     var findings = [];
-    // 充电过程解析
-    var stageDesc = '总耗时 ' + formatDur(metrics.durationMin) + '，峰值功率 ' + metrics.peakW + ' W，电表侧约消耗 ' + metrics.acKwh.toFixed(2) + ' 度电（' + metrics.acWh + ' Wh）。';
+    var stageDesc = '总耗时 ' + formatDur(metrics.durationMin) + '，峰值功率 ' + metrics.peakW + ' W，电表侧消耗 ' + metrics.acKwh.toFixed(2) + ' 度电（' + metrics.acWh + ' Wh）。';
     if (metrics.ccMin > 0 || metrics.cvMin > 0 || metrics.floatMin > 0) {
       stageDesc += ' 其中恒流约 ' + formatDur(metrics.ccMin) + '、恒压降流约 ' + formatDur(metrics.cvMin) + (metrics.floatMin > 0 ? '、浮充涓流约 ' + formatDur(metrics.floatMin) + '（均功 ' + metrics.floatAvgW + ' W）。' : '。');
     }
     findings.push({ title: '充电曲线拆解', text: stageDesc, tone: 'info' });
 
-    // 特殊事件解读
     if (metrics.chargeStatus === 'partial_cutoff') {
       findings.push({
         title: '检测到提前截止',
-        text: '断电前功率仍高达 ' + metrics.preCutoffW + ' W，属于提前拔枪、充电桩定时/余额截止或保护断电，并非电池容量衰减。若下次想测准满电续航，建议等待进入浮充后自然转绿灯。',
+        text: '断电前功率仍高达 ' + metrics.preCutoffW + ' W，属于提前拔枪、充电桩定时/余额截止或保护断电，并非电池容量衰减。若想测准满电续航，建议等待自然转绿灯。',
         tone: 'warn'
       });
     } else if (metrics.dipBeforeFloat) {
@@ -831,7 +875,22 @@
       });
     }
 
-    // 电瓶健康度点评
+    if (isShallowTopup) {
+      findings.push({
+        title: '已自动识别为浅放补电',
+        text: '本次仅补充了约 ' + Math.round(dodRatio * 100) + '% 的可用电量，系统已自动按能耗比例折算满电续航，不会拉低你的真实满电均值。浅放勤充非常有利于延长' + chemName + '寿命！',
+        tone: 'good'
+      });
+    }
+
+    if (envTags.length) {
+      var hasCold = envTags.indexOf('冬季低温') !== -1;
+      var envNote = '本次标注场景：' + envTags.join('、') + '。';
+      if (hasCold) envNote += ' 低温下铅酸/石墨烯活性下降约 15%~25%，续航缩短属于正常物理现象，气温回升后会自然恢复。';
+      else envNote += ' 载人/雨天/顶风会阶段性抬高每公里电耗，记录标签有助于区分外因与电瓶衰减。';
+      findings.push({ title: '环境因素修正', text: envNote, tone: 'info' });
+    }
+
     var battText = '当前配置为 ' + vehicle.voltage + 'V ' + vehicle.capacityAh + 'Ah ' + chemName + '（标称 ' + metrics.nomWh + ' Wh），本次估算净补能占标称容量约 ' + Math.round(metrics.capacityRatio * 100) + '%。';
     if (vehicle.chemistry !== 'lithium' && metrics.floatMin >= 10) {
       if (metrics.floatAvgW <= 45) {
@@ -842,24 +901,23 @@
     }
     if (trendDeltaPct != null) {
       battText += trendDeltaPct >= -5
-        ? (' 结合历史记录，近期续航保持稳定（变化 ' + (trendDeltaPct >= 0 ? '+' : '') + trendDeltaPct + '%）。')
-        : (' 对比早期记录，近期满电续航下降约 ' + Math.abs(trendDeltaPct) + '%，如非冬季低温影响，需持续观察衰减。');
+        ? (' 结合历史折算满电记录，近期续航保持稳定（变化 ' + (trendDeltaPct >= 0 ? '+' : '') + trendDeltaPct + '%）。')
+        : (' 对比早期记录，近期折算满电续航下降约 ' + Math.abs(trendDeltaPct) + '%，如非冬季低温影响，需持续观察衰减。');
     }
     findings.push({ title: '电瓶健康分析', text: battText, tone: healthScore >= 82 ? 'good' : 'warn' });
 
-    // 能耗复盘（如果有上轮里程）
     if (whPerKm != null) {
-      var effText = '上轮骑行 ' + prevKm + ' km，折合每公里耗电约 ' + whPerKm + ' Wh/km（每度电可跑 ' + kmPerKwh + ' km）。';
+      var effText = '上轮骑行 ' + prevKm + ' km，折合每公里耗电约 ' + whPerKm + ' Wh/km（每度电可跑 ' + kmPerKwh + ' km）'
+        + (impliedFullFromWh ? ('，按此电耗折算满电理论续航约 ' + Math.round(impliedFullFromWh) + ' km。') : '。');
       if (avgHistWhPerKm) {
         var diffPct = Math.round(((whPerKm - avgHistWhPerKm) / avgHistWhPerKm) * 100);
         effText += Math.abs(diffPct) <= 6
           ? ' 与你历史平均电耗基本持平。'
-          : (diffPct > 0 ? (' 比历史均值偏高 ' + diffPct + '%（可能因载人、逆风、胎压低或低温）。') : (' 比历史均值省电 ' + Math.abs(diffPct) + '%，路况与骑行习惯很赞！'));
+          : (diffPct > 0 ? (' 比历史均值偏高 ' + diffPct + '%。') : (' 比历史均值省电 ' + Math.abs(diffPct) + '%，骑行习惯很赞！'));
       }
       findings.push({ title: '上轮能耗复盘', text: effText, tone: 'info' });
     }
 
-    // 养护建议
     var tip = metrics.chargeStatus === 'partial_cutoff'
       ? '本轮属于非满充状态，建议余量降到 20% 前及时补电，铅酸/石墨烯电池忌深度亏电。'
       : (metrics.floatMin > 90
@@ -868,6 +926,8 @@
 
     return {
       statusTag: statusTag,
+      isShallowTopup: isShallowTopup,
+      dodPct: Math.round(dodRatio * 100),
       headline: headline,
       predictedRangeKm: predictedRange,
       rangeLowKm: rangeLow,
