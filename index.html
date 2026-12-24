@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#eef7fd" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#07131f" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="续航记录">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
+<link rel="apple-touch-icon" href="./icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<title>电瓶车续航记录本 · 智能电瓶管家</title>
+<meta name="description" content="iOS 液态玻璃风电瓶车续航与充电曲线分析 PWA：本地离线识别充电功率曲线、估算充入电量、预测剩余续航与评估电瓶健康度">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+
+<!-- 玻璃球入水激起水花 60fps Canvas 开屏动画 -->
+<div class="splash-overlay" id="splashOverlay" aria-hidden="true">
+  <canvas id="splashCanvas"></canvas>
+  <div class="splash-copy" id="splashCopy">
+    <strong>续航记录</strong>
+    <span>每一程，都算数</span>
+  </div>
+  <button class="splash-skip" id="splashSkip" type="button">跳过</button>
+</div>
+
+<div class="app-shell">
+  <!-- 顶部品牌栏 -->
+  <header class="topbar">
+    <div class="brand-row">
+      <div class="brand-orb">
+        <img src="./icons/icon-192.png" alt="续航记录">
+      </div>
+      <div class="brand-text">
+        <h1 id="vehicleTitle">电瓶车续航记录本</h1>
+        <p id="vehicleSpecLine">48V 20Ah 铅酸电池 · 本地离线运行</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="icon-pill" id="topUploadBtn" type="button" title="上传充电曲线">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        传曲线
+      </button>
+    </div>
+  </header>
+
+  <div class="banner warn" id="warnBanner">当前浏览器无法使用 localStorage，数据仅本次会话有效，请及时在「车辆」页导出备份。</div>
+  <div class="banner" id="pwaHint"></div>
+
+  <!-- ==================== TAB 1: 首页仪表盘 ==================== -->
+  <main class="tab-view is-active" id="view-home" data-tab="home">
+    <!-- 实时剩余续航弧形表盘 -->
+    <section class="glass-card hero-gauge-card" id="heroGaugeCard" data-level="ok">
+      <div class="gauge-layout">
+        <div class="gauge-wrap">
+          <svg class="gauge-svg" viewBox="0 0 180 164">
+            <defs>
+              <linearGradient id="gaugeGradOk" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#0ea5e9"/>
+                <stop offset="100%" stop-color="#10b981"/>
+              </linearGradient>
+              <linearGradient id="gaugeGradWarn" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#f59e0b"/>
+                <stop offset="100%" stop-color="#fbbf24"/>
+              </linearGradient>
+              <linearGradient id="gaugeGradLow" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#e11d48"/>
+                <stop offset="100%" stop-color="#fb7185"/>
+              </linearGradient>
+            </defs>
+            <!-- 240度开放弧形底轨 -->
+            <path d="M 32 132 A 70 70 0 1 1 148 132" fill="none" stroke="currentColor" stroke-opacity="0.12" stroke-width="14" stroke-linecap="round"/>
+            <path id="gaugeArc" d="M 32 132 A 70 70 0 1 1 148 132" fill="none" stroke="url(#gaugeGradOk)" stroke-width="14" stroke-linecap="round" stroke-dasharray="293.2" stroke-dashoffset="0" style="transition:stroke-dashoffset 0.65s cubic-bezier(0.22,1,0.36,1)"/>
+          </svg>
+          <div class="gauge-center">
+            <div class="gauge-label">预计剩余续航</div>
+            <div class="gauge-num" id="heroRemainKm">45</div>
+            <div class="gauge-unit">公里 (km)</div>
+            <div class="gauge-pct-pill" id="heroRemainPct">约 100%</div>
+          </div>
+        </div>
+
+        <div class="hero-info">
+          <div class="hero-status-badge" id="heroStatusBadge"><span class="dot"></span>电量充沛 · 可安心出行</div>
+          <div class="hero-kv-grid">
+            <div class="hero-kv">
+              <span>本轮已骑行</span>
+              <strong id="heroOpenKm">0<small>km</small></strong>
+            </div>
+            <div class="hero-kv">
+              <span>本轮预测满程</span>
+              <strong id="heroPredKm">45<small>km</small></strong>
+            </div>
+          </div>
+          <div class="hero-agent-tip">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+            <span id="heroAgentLine">记录每次骑行并在充完电上传功率曲线，智能体会自动为你校准真实续航与电瓶健康度。</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-cta-row">
+        <button class="btn btn-primary" id="homeAddRideBtn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          记录本次骑行
+        </button>
+        <button class="btn btn-soft" id="homeSettleBtn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="16" height="10" rx="2"/><path d="M22 11v2"/><path d="m10 9-2 3h3l-2 3"/></svg>
+          充电结算
+        </button>
+      </div>
+    </section>
+
+    <!-- 常用路线一键快记 -->
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s-7-4.5-7-11a7 7 0 1 1 14 0c0 6.5-7 11-7 11z"/><circle cx="12" cy="11" r="2.5"/></svg></span>
+          常用路线一键快记
+        </div>
+        <button class="btn btn-ghost btn-xs" id="manageRoutesBtn" type="button">编辑</button>
+      </div>
+      <div class="route-grid" id="homeRouteGrid"></div>
+    </section>
+
+    <!-- 4 项核心指标 -->
+    <section class="stats-grid">
+      <div class="stat-tile">
+        <div class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>累计总里程</div>
+        <div class="v" id="stTotal">0<small>km</small></div>
+        <div class="s" id="stTotalSub">等待首次记录</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>累计充电</div>
+        <div class="v" id="stCount">0<small>次</small></div>
+        <div class="s" id="stCountSub">尚未结算</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="16" height="10" rx="2"/><path d="M22 11v2"/></svg>平均满电续航</div>
+        <div class="v" id="stAvg">—</div>
+        <div class="s" id="stAvgSub">结算后自动统计</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z"/><path d="m9 12 2 2 4-4"/></svg>电瓶健康评分</div>
+        <div class="v" id="stHealth">—</div>
+        <div class="s" id="stHealthSub">传曲线后自动评估</div>
+      </div>
+    </section>
+
+    <!-- 首页最近智能体诊断速览 -->
+    <section class="glass-card" id="homeLatestReportCard">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19h16"/><path d="m6 15 4-6 4 4 4-8"/></svg></span>
+          最近一次充电智能分析
+        </div>
+        <button class="btn btn-soft btn-xs" id="homeGoAnalyzeBtn" type="button">查看档案</button>
+      </div>
+      <div id="homeLatestReportBody"></div>
+    </section>
+  </main>
+
+  <!-- ==================== TAB 2: 骑行与充电记录 ==================== -->
+  <section class="tab-view" id="view-records" data-tab="records">
+    <div class="segmented" role="tablist">
+      <button class="seg-btn is-active" id="segRides" type="button" data-seg="rides">骑行记录 (<span id="segRideCnt">0</span>)</button>
+      <button class="seg-btn" id="segCharges" type="button" data-seg="charges">充电结算 (<span id="segChargeCnt">0</span>)</button>
+    </div>
+
+    <div id="recordsRidesPane">
+      <div class="card-title-row" style="padding:0 2px">
+        <span style="font-size:12.5px;color:var(--muted)">蓝色边框为本轮待结算骑行</span>
+        <button class="btn btn-primary btn-sm" id="recAddRideBtn" type="button">+ 记录骑行</button>
+      </div>
+      <div class="item-list" id="ridesList"></div>
+    </div>
+
+    <div id="recordsChargesPane" class="hidden">
+      <div class="card-title-row" style="padding:0 2px">
+        <span style="font-size:12.5px;color:var(--muted)">每次结算均可随时补传充电曲线</span>
+        <button class="btn btn-soft btn-sm" id="recSettleBtn" type="button">⚡ 结算本轮</button>
+      </div>
+      <div class="item-list" id="chargesList"></div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 3: 智能分析与电瓶健康 ==================== -->
+  <section class="tab-view" id="view-analyze" data-tab="analyze">
+    <!-- 上传充电功率曲线 -->
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></span>
+          充电曲线本地智能体
+        </div>
+        <span class="badge badge-good">100% 离线解析</span>
+      </div>
+      <p class="card-sub">上传充电桩功率曲线截图，纯本地算法自动提取波形、刻度、三段式阶段，计算充入电量并预测本轮续航</p>
+      <div class="upload-zone" id="analyzeUploadZone">
+        <div class="u-ico">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        </div>
+        <strong>点此选择充电功率曲线截图</strong>
+        <span>自动识别功率上限、起止时间、恒流/恒压/浮充阶段与提前断电</span>
+      </div>
+      <input type="file" id="curveFileInput" accept="image/*" class="hidden">
+    </section>
+
+    <!-- 电瓶健康度 SOH 综合档案 -->
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span>
+          电瓶健康档案 (SOH)
+        </div>
+        <span class="badge badge-open" id="sohGradeBadge">等待数据</span>
+      </div>
+      <div id="sohBody"></div>
+    </section>
+
+    <!-- 多次充电功率曲线叠加对比 -->
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 14c2-6 5-6 7-2s4 2 6-6"/></svg></span>
+          历史充电曲线叠加对比
+        </div>
+      </div>
+      <p class="card-sub">按时间轴叠加历次充电功率曲线（W），直观看出恒流变短或浮充功耗升高</p>
+      <div class="chart-box" id="overlayCurvesChart"></div>
+      <div class="legend-row" id="overlayCurvesLegend"></div>
+    </section>
+
+    <!-- 续航趋势图 -->
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16"/><rect x="6" y="10" width="3" height="10" rx="1"/><rect x="11" y="6" width="3" height="14" rx="1"/><rect x="16" y="12" width="3" height="8" rx="1"/></svg></span>
+          每次充电续航趋势
+        </div>
+      </div>
+      <div class="chart-box" id="rangeTrendChart"></div>
+    </section>
+
+    <!-- 充入电量与单位能耗图 -->
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></span>
+          充入电量 (Wh) 与电耗 (Wh/km)
+        </div>
+      </div>
+      <div class="chart-box" id="energyTrendChart"></div>
+    </section>
+  </section>
+
+  <!-- ==================== TAB 4: 车辆与设置 ==================== -->
+  <section class="tab-view" id="view-vehicle" data-tab="vehicle">
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="17" r="3"/><circle cx="17" cy="17" r="3"/><path d="M7 17h10M11 8V5h4l3 3"/></svg></span>
+          我的电瓶车参数
+        </div>
+      </div>
+      <p class="card-sub">准确配置电压与容量后，智能体才能精准计算充入占比与电池老化程度</p>
+      <div class="form-grid">
+        <div class="field full">
+          <label for="vName">爱车名称</label>
+          <input type="text" id="vName" maxlength="20" placeholder="例如：小蓝电瓶车">
+        </div>
+        <div class="field">
+          <label for="vChem">电池类型</label>
+          <select id="vChem">
+            <option value="lead_acid">铅酸电池（三段式）</option>
+            <option value="graphene">石墨烯电池（三段式）</option>
+            <option value="lithium">锂电池（两段式）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="vVolt">额定电压 (V)</label>
+          <select id="vVolt">
+            <option value="48">48 V</option>
+            <option value="60">60 V</option>
+            <option value="72">72 V</option>
+            <option value="36">36 V</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="vAh">额定容量 (Ah)</label>
+          <input type="number" id="vAh" min="8" max="60" step="1" inputmode="numeric">
+        </div>
+        <div class="field">
+          <label for="vRatedKm">参考满电续航 (km)</label>
+          <input type="number" id="vRatedKm" min="10" max="200" step="1" inputmode="numeric">
+        </div>
+        <div class="field">
+          <label for="vEff">充电器效率</label>
+          <select id="vEff">
+            <option value="0.85">85%（标准铅酸）</option>
+            <option value="0.88">88%（高效/石墨烯）</option>
+            <option value="0.90">90%（锂电充电器）</option>
+            <option value="0.80">80%（老旧充电器）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="vDate">电瓶启用年月</label>
+          <input type="month" id="vDate">
+        </div>
+      </div>
+      <button class="btn btn-primary" id="saveVehicleBtn" type="button" style="width:100%">保存车辆参数</button>
+    </section>
+
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg></span>
+          外观与动效
+        </div>
+      </div>
+      <div class="field">
+        <label>主题模式</label>
+        <div class="theme-pills" id="themePills">
+          <button class="theme-pill" type="button" data-theme-opt="auto">跟随系统</button>
+          <button class="theme-pill" type="button" data-theme-opt="light">清透浅色</button>
+          <button class="theme-pill" type="button" data-theme-opt="dark">深邃暗夜</button>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>玻璃球入水开屏动画</strong>
+          <span>重新欣赏 60fps 水花与涟漪入场效果</span>
+        </div>
+        <button class="btn btn-soft btn-sm" id="replaySplashBtn" type="button">立即重播</button>
+      </div>
+    </section>
+
+    <section class="glass-card">
+      <div class="card-title-row">
+        <div class="card-title">
+          <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span>
+          数据备份与迁移
+        </div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>导出完整备份 (JSON)</strong>
+          <span>包含骑行、充电、曲线采样与车辆配置，可存到 iCloud 文件</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="exportBtn" type="button">导出</button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>导入备份数据</strong>
+          <span>无缝兼容旧版续航记录本导出文件</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="importBtn" type="button">导入</button>
+        <input type="file" id="importFile" accept=".json,application/json" class="hidden">
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong style="color:var(--danger)">清空全部本地记录</strong>
+          <span>不可恢复，操作前建议先导出备份</span>
+        </div>
+        <button class="btn btn-danger-soft btn-sm" id="clearBtn" type="button">清空</button>
+      </div>
+    </section>
+  </section>
+</div>
+
+<!-- 底部 iOS 悬浮导航栏 -->
+<nav class="tabbar-wrap" aria-label="主导航">
+  <div class="tabbar">
+    <button class="tab-btn is-active" type="button" data-go="home">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10"/><path d="M12 12 19 5"/><circle cx="12" cy="12" r="2"/></svg>
+      <span>首页</span>
+    </button>
+    <button class="tab-btn" type="button" data-go="records">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+      <span>记录</span>
+    </button>
+    <button class="tab-btn" type="button" data-go="analyze">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+      <span>智能分析</span>
+    </button>
+    <button class="tab-btn" type="button" data-go="vehicle">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+      <span>车辆</span>
+    </button>
+  </div>
+</nav>
+
+<!-- ==================== 弹窗 1：记录/编辑骑行 ==================== -->
+<div class="modal-backdrop" id="rideModal">
+  <div class="modal-sheet" role="dialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <h3 id="rideModalTitle">记录骑行距离</h3>
+      <button class="sheet-close" type="button" data-close="rideModal">&times;</button>
+    </div>
+    <div class="field">
+      <label for="fTime">骑行时间</label>
+      <input type="datetime-local" id="fTime">
+    </div>
+    <div class="field">
+      <label for="fKm">骑行距离 (km)</label>
+      <input type="number" id="fKm" step="0.1" min="0.1" max="1000" inputmode="decimal" placeholder="大概多远？例如 5.5">
+      <div class="quick-km-row" id="quickKmRow">
+        <button type="button" data-km="1">+1 km</button>
+        <button type="button" data-km="2">+2 km</button>
+        <button type="button" data-km="3">+3 km</button>
+        <button type="button" data-km="5">+5 km</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="fNote">备注（选填：载人 / 下雨 / 顶风 / 爬坡）</label>
+      <input type="text" id="fNote" maxlength="30" placeholder="方便回忆这次耗电原因">
+    </div>
+    <div class="err-box" id="rideErr"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" type="button" data-close="rideModal">取消</button>
+      <button class="btn btn-primary" id="rideSaveBtn" type="button">保存记录</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 弹窗 2：充电结算（支持同时传曲线或先结算后补传） ==================== -->
+<div class="modal-backdrop" id="settleModal">
+  <div class="modal-sheet" role="dialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <h3>本次充电 · 结算续航</h3>
+      <button class="sheet-close" type="button" data-close="settleModal">&times;</button>
+    </div>
+    <div id="settleSummaryBox" class="agent-card" style="margin-bottom:14px"></div>
+    <div class="field">
+      <label for="settleNote">充电备注（选填）</label>
+      <input type="text" id="settleNote" maxlength="40" placeholder="例如：楼下充电桩充满 / 急用提前拔枪">
+    </div>
+    <div class="sheet-actions" style="flex-direction:column">
+      <button class="btn btn-emerald" id="settleWithCurveBtn" type="button" style="width:100%">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        结算并立即上传充电曲线分析
+      </button>
+      <button class="btn btn-soft" id="settleOnlyBtn" type="button" style="width:100%">先仅结算续航（充完电后再补传曲线）</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 弹窗 3：曲线识别确认与智能体报告 ==================== -->
+<div class="modal-backdrop" id="curveModal">
+  <div class="modal-sheet" role="dialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <h3 id="curveModalTitle">充电曲线识别确认</h3>
+      <button class="sheet-close" type="button" data-close="curveModal">&times;</button>
+    </div>
+
+    <!-- 识别确认态 -->
+    <div id="curveConfirmStage">
+      <div class="ocr-chip" id="ocrStatusChip">已自动提取曲线与坐标刻度，请核对或微调</div>
+      <div class="preview-canvas-wrap">
+        <canvas id="curveVerifyCanvas"></canvas>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="cMaxW">纵轴最大功率 (W)</label>
+          <input type="number" id="cMaxW" min="40" max="2000" step="1" inputmode="numeric">
+        </div>
+        <div class="field">
+          <label for="cDurMin">充电总时长 (分钟)</label>
+          <input type="number" id="cDurMin" min="5" max="1200" step="1" inputmode="numeric">
+        </div>
+        <div class="field">
+          <label for="cStartHms">起始时间 (HH:MM:SS)</label>
+          <input type="text" id="cStartHms" placeholder="12:03:26">
+        </div>
+        <div class="field">
+          <label for="cEndHms">结束时间 (HH:MM:SS)</label>
+          <input type="text" id="cEndHms" placeholder="16:05:56">
+        </div>
+        <div class="field full">
+          <label for="cTargetCharge">关联到哪次充电记录</label>
+          <select id="cTargetCharge"></select>
+        </div>
+      </div>
+      <div class="err-box" id="curveErr"></div>
+      <div class="sheet-actions">
+        <button class="btn btn-ghost" type="button" data-close="curveModal">取消</button>
+        <button class="btn btn-primary" id="curveRunAgentBtn" type="button">生成智能分析报告</button>
+      </div>
+    </div>
+
+    <!-- 报告查看态 -->
+    <div id="curveReportStage" class="hidden">
+      <div class="preview-canvas-wrap hidden" id="curveSavedImgWrap">
+        <img id="curveSavedImg" alt="充电曲线原图">
+      </div>
+      <div id="curveReportContent"></div>
+      <div class="sheet-actions">
+        <button class="btn btn-ghost btn-sm hidden" id="curveReuploadBtn" type="button">重新传图</button>
+        <button class="btn btn-primary" type="button" data-close="curveModal">知道了</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 弹窗 4：常用路线管理 ==================== -->
+<div class="modal-backdrop" id="routesModal">
+  <div class="modal-sheet" role="dialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <h3>管理常用快捷路线</h3>
+      <button class="sheet-close" type="button" data-close="routesModal">&times;</button>
+    </div>
+    <div id="routesEditList" class="item-list" style="margin-bottom:14px"></div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="newRouteLabel">新路线名称</label>
+        <input type="text" id="newRouteLabel" maxlength="16" placeholder="例：去图书馆">
+      </div>
+      <div class="field">
+        <label for="newRouteKm">距离 (km)</label>
+        <input type="number" id="newRouteKm" step="0.1" min="0.1" max="200" inputmode="decimal" placeholder="2.4">
+      </div>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn btn-soft" id="addRouteBtn" type="button">+ 添加路线</button>
+      <button class="btn btn-primary" type="button" data-close="routesModal">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast">
+  <span id="toastText"></span>
+  <button class="toast-undo hidden" id="toastUndoBtn" type="button">撤销</button>
+</div>
+
+<script src="./storage.js"></script>
+<script src="./splash.js"></script>
+<script src="./curve-analyzer.js"></script>
+<script src="./app.js"></script>
+<script>
+/* 手机 Safari / Chrome 安装提示与 Service Worker 注册 */
+(function () {
+  try {
+    var ua = navigator.userAgent;
+    var isMobile = /Android|iPhone|iPad|iPod/i.test(ua);
+    var standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+    if (isMobile && !standalone && !localStorage.getItem('pwa-hint-off-v3')) {
+      var el = document.getElementById('pwaHint');
+      if (el) {
+        var isIOS = /iPhone|iPad|iPod/.test(ua) && !/Android/i.test(ua);
+        el.textContent = isIOS
+          ? '💡 在 Safari 点底部「分享」→「添加到主屏幕」，即可像原生 App 一样全屏沉浸使用（点此关闭）。'
+          : '💡 在浏览器菜单选择「添加到主屏幕 / 安装应用」，即可离线全屏使用（点此关闭）。';
+        el.style.display = 'block';
+        el.style.cursor = 'pointer';
+        el.onclick = function () { el.style.display = 'none'; try { localStorage.setItem('pwa-hint-off-v3', '1'); } catch (e) {} };
+      }
+    }
+  } catch (e) {}
+
+  var okProto = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  if ('serviceWorker' in navigator && okProto) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('./sw.js').catch(function () {});
+    });
+  }
+})();
+</script>
+</body>
+</html>
