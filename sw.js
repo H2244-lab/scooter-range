@@ -1,6 +1,6 @@
-/* 电瓶车续航记录本 v3.1 - Service Worker
+/* 电瓶车续航记录本 v3.2 - Service Worker
    策略：网络优先回退缓存，后台更新就绪后提示一键刷新，离线时完整可用 */
-var CACHE = 'scooter-range-v8';
+var CACHE = 'scooter-range-v9';
 var ASSETS = [
   './',
   './index.html',

@@ -1,7 +1,11 @@
 /* ==========================================================================
-   app.js — 电瓶车续航记录本 v3.1 主控制器
-   新增：浅充/满充智能校准、环境标签、充电明细展开与编辑、
-         可交互多维图表（点击看详情 + 叠加曲线开关/时间线读数）、快捷路线在线编辑
+   app.js — 电瓶车续航记录本 v3.2 主控制器
+   升级内容：
+   1. iOS 弹簧风动效体系：底部液态玻璃滑动胶囊、首页表盘扫圈+发光追踪圆点+数字递增、
+      「智能分析」切页重置 + 滚入视野现场触发（SOH圆环/进度条、曲线描边、柱状图错峰升起）
+   2. 「能跑完吗？」路况/低温实时折算 + 常用路线可行性红绿灯指示 + 结算标签自动带入
+   3. 「正在充电」Tesla 式双态表盘倒计时持久化 + 液态脉冲光效 + .ics iPhone 拔电日历提醒
+   4. 叠加功率曲线 60fps 手指按住左右拖动连续读数（Scrubbing）
    ========================================================================== */
 (function () {
   'use strict';
@@ -11,12 +15,19 @@
   var $ = function (s) { return document.querySelector(s); };
   var $$ = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
 
+  var SCENARIOS = {
+    cold: { factor: 0.80, label: '低温', envTag: '冬季低温' },
+    passenger: { factor: 0.85, label: '载人', envTag: '载人' },
+    rain: { factor: 0.88, label: '雨风', envTag: '雨天' }
+  };
+
   var state = {
     rides: [],
     charges: [],
     meta: null,
     activeTab: 'home',
     activeSeg: 'rides',
+    chargeModalMode: 'start',
     editRideId: null,
     editChargeId: null,
     editRouteId: null,
@@ -27,11 +38,19 @@
     expandedChargeIds: {},
     hiddenOverlayKeys: {},
     overlayProbeFrac: null,
+    overlayMeta: null,
     selectedRangeIdx: null,
     selectedEnergyIdx: null,
     pendingCurve: null,
     reuploadChargeId: null,
-    toastUndoFn: null
+    toastUndoFn: null,
+    animatedCards: {},
+    analyzeObserver: null,
+    gaugeAnimId: null,
+    gaugeCurPct: 0,
+    gaugeCurVal: 0,
+    sohAnimId: null,
+    chargeTickTimer: null
   };
 
   /* ---------------- 通用工具 ---------------- */
@@ -41,6 +60,10 @@
     });
   }
   function pad(n) { return String(n).padStart(2, '0'); }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function prefersReducedMotion() {
+    return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
   function nowLocal() {
     var d = new Date();
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
@@ -54,6 +77,29 @@
     if (!t || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(t)) return '—';
     var p = t.split('T'), d = p[0].split('-');
     return d[0] + '/' + pad(parseInt(d[1], 10)) + '/' + pad(parseInt(d[2], 10)) + ' ' + p[1];
+  }
+  function fmtClock(epochMs) {
+    var d = new Date(epochMs);
+    return pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function fmtEtaDayClock(epochMs) {
+    var now = new Date();
+    var target = new Date(epochMs);
+    var sameDay = now.getFullYear() === target.getFullYear() && now.getMonth() === target.getMonth() && now.getDate() === target.getDate();
+    return (sameDay ? '今日 ' : '明日 ') + fmtClock(epochMs);
+  }
+  function fmtShortDur(min) {
+    min = Math.max(0, Math.round(min));
+    var h = Math.floor(min / 60), m = min % 60;
+    if (h <= 0) return m + ' 分钟';
+    if (m === 0) return h + ' 小时';
+    return h + ' 小时 ' + m + ' 分';
+  }
+  function fmtCountdownClock(min) {
+    min = Math.max(0, Math.round(min));
+    var h = Math.floor(min / 60), m = min % 60;
+    if (h <= 0) return String(m);
+    return h + ':' + pad(m);
   }
   function fmtKm(v) {
     if (v == null || !isFinite(v)) return '—';
@@ -112,7 +158,36 @@
     });
   }
 
-  /* ---------------- 核心统计计算（支持浅放补电区分） ---------------- */
+  /* ---------------- 路况折算 & 路线可行性判断 ---------------- */
+  function getScenarioInfo() {
+    var list = (state.meta && Array.isArray(state.meta.activeScenarios)) ? state.meta.activeScenarios : [];
+    var factor = 1;
+    var labels = [];
+    var envTags = [];
+    list.forEach(function (k) {
+      if (SCENARIOS[k]) {
+        factor *= SCENARIOS[k].factor;
+        labels.push(SCENARIOS[k].label);
+        if (envTags.indexOf(SCENARIOS[k].envTag) === -1) envTags.push(SCENARIOS[k].envTag);
+      }
+    });
+    factor = Math.max(0.55, Math.round(factor * 100) / 100);
+    return { keys: list, factor: factor, labels: labels, envTags: envTags };
+  }
+
+  function routeFeasibility(rt, remainKm) {
+    var isRound = /往返/.test((rt.label || '') + ' ' + (rt.note || ''));
+    if (isRound) {
+      if (remainKm >= rt.km * 1.15) return { cls: 'is-ok', text: '稳妥' };
+      if (remainKm >= rt.km * 0.95) return { cls: 'is-warn', text: '偏紧' };
+      return { cls: 'is-low', text: '需充电' };
+    }
+    if (remainKm >= rt.km * 2 * 1.1) return { cls: 'is-ok', text: '往返稳' };
+    if (remainKm >= rt.km * 1.05) return { cls: 'is-warn', text: '够单程' };
+    return { cls: 'is-low', text: '需充电' };
+  }
+
+  /* ---------------- 核心统计计算（支持浅放补电与路况实时折算） ---------------- */
   function isChargeShallow(ch, vehicle) {
     var d = ch.depth || 'auto';
     if (d === 'topup' || d === 'half') return true;
@@ -183,18 +258,20 @@
     var latestCurveItem = allCurves.length ? allCurves[allCurves.length - 1] : null;
     var latestReport = latestCurveItem && latestCurveItem.curve.report ? latestCurveItem.curve.report : null;
 
-    var predictedCycleKm = v.ratedRangeKm || 45;
+    var basePredictedCycleKm = v.ratedRangeKm || 45;
     var predSource = '车辆标称参考（首次使用）';
     if (latestReport && latestReport.predictedRangeKm) {
-      predictedCycleKm = latestReport.predictedRangeKm;
+      basePredictedCycleKm = latestReport.predictedRangeKm;
       predSource = '智能体根据充电曲线与能耗折算';
     } else if (avgFullCharge != null) {
-      predictedCycleKm = Math.round(avgFullCharge * 10) / 10;
+      basePredictedCycleKm = Math.round(avgFullCharge * 10) / 10;
       predSource = '根据历史满放满充均值估算';
     }
 
+    var scenario = getScenarioInfo();
+    var predictedCycleKm = Math.round(basePredictedCycleKm * scenario.factor * 10) / 10;
     var remainKm = Math.max(0, Math.round((predictedCycleKm - openKm) * 10) / 10);
-    var remainPct = predictedCycleKm > 0 ? Math.max(0, Math.min(100, Math.round((remainKm / predictedCycleKm) * 100))) : 0;
+    var remainPct = predictedCycleKm > 0 ? clamp(Math.round((remainKm / predictedCycleKm) * 100), 0, 100) : 0;
 
     return {
       allRides: state.rides.length,
@@ -210,6 +287,8 @@
       allCurves: allCurves,
       latestCurveItem: latestCurveItem,
       latestReport: latestReport,
+      basePredictedCycleKm: basePredictedCycleKm,
+      scenario: scenario,
       predictedCycleKm: predictedCycleKm,
       predSource: predSource,
       remainKm: remainKm,
@@ -223,6 +302,231 @@
     Store.saveMeta(state.meta);
   }
 
+  /* ---------------- 首页弧形表盘同步 rAF 动效（弧线 + 光点 + 数字） ---------------- */
+  function setGaugeVisual(pct, level) {
+    var arc = $('#gaugeArc');
+    var tipGroup = $('#gaugeTipGroup');
+    var tipHalo = $('#gaugeTipHalo');
+    var tipDot = $('#gaugeTipDot');
+    var tipCore = $('#gaugeTipCore');
+    if (!arc) return;
+
+    var totalLen = 303.2;
+    try { totalLen = arc.getTotalLength() || 303.2; } catch (e) {}
+    var p = clamp(pct / 100, 0, 1);
+
+    arc.setAttribute('stroke-dasharray', totalLen.toFixed(1));
+    arc.style.strokeDashoffset = (totalLen * (1 - p)).toFixed(2);
+    arc.setAttribute('stroke',
+      level === 'charging' ? 'url(#gaugeGradCharge)'
+        : level === 'low' ? 'url(#gaugeGradLow)'
+        : level === 'warn' ? 'url(#gaugeGradWarn)'
+        : 'url(#gaugeGradOk)'
+    );
+
+    var dotColor = level === 'charging' ? '#10b981'
+      : level === 'low' ? '#f43f5e'
+      : level === 'warn' ? '#f59e0b'
+      : '#0ea5e9';
+
+    if (tipDot && tipHalo && tipCore && tipGroup) {
+      try {
+        var pt = arc.getPointAtLength(totalLen * p);
+        tipHalo.setAttribute('cx', pt.x.toFixed(2));
+        tipHalo.setAttribute('cy', pt.y.toFixed(2));
+        tipDot.setAttribute('cx', pt.x.toFixed(2));
+        tipDot.setAttribute('cy', pt.y.toFixed(2));
+        tipCore.setAttribute('cx', pt.x.toFixed(2));
+        tipCore.setAttribute('cy', pt.y.toFixed(2));
+        tipHalo.setAttribute('fill', dotColor);
+        tipDot.setAttribute('fill', dotColor);
+        tipGroup.style.opacity = p <= 0.005 ? '0.25' : '1';
+      } catch (e) {}
+    }
+  }
+
+  function animateHeroGauge(opts) {
+    // opts: { targetPct, targetVal, level, fromZero, formatVal, formatPct }
+    if (state.gaugeAnimId) {
+      cancelAnimationFrame(state.gaugeAnimId);
+      state.gaugeAnimId = null;
+    }
+    var numEl = $('#heroRemainKm');
+    var pctEl = $('#heroRemainPct');
+    var targetPct = clamp(opts.targetPct, 0, 100);
+    var targetVal = opts.targetVal;
+
+    if (prefersReducedMotion()) {
+      state.gaugeCurPct = targetPct;
+      state.gaugeCurVal = targetVal;
+      setGaugeVisual(targetPct, opts.level);
+      if (numEl) numEl.textContent = opts.formatVal(targetVal);
+      if (pctEl) pctEl.textContent = opts.formatPct(targetPct);
+      return;
+    }
+
+    var startPct = opts.fromZero ? 0 : state.gaugeCurPct;
+    var startVal = opts.fromZero ? 0 : state.gaugeCurVal;
+    var duration = opts.fromZero ? 740 : 480;
+    var t0 = performance.now();
+
+    function frame(now) {
+      var raw = clamp((now - t0) / duration, 0, 1);
+      // 柔和 iOS 弹簧减速曲线
+      var ease = 1 - Math.pow(1 - raw, 3.15);
+      var curPct = startPct + (targetPct - startPct) * ease;
+      var curVal = startVal + (targetVal - startVal) * ease;
+      state.gaugeCurPct = curPct;
+      state.gaugeCurVal = curVal;
+
+      setGaugeVisual(curPct, opts.level);
+      if (numEl) numEl.textContent = opts.formatVal(raw >= 1 ? targetVal : curVal);
+      if (pctEl) pctEl.textContent = opts.formatPct(Math.round(raw >= 1 ? targetPct : curPct));
+
+      if (raw < 1) {
+        state.gaugeAnimId = requestAnimationFrame(frame);
+      } else {
+        state.gaugeAnimId = null;
+      }
+    }
+    state.gaugeAnimId = requestAnimationFrame(frame);
+  }
+
+  /* ---------------- 底部液态玻璃滑动胶囊 ---------------- */
+  function updateTabbarPill(instant) {
+    var pill = $('#tabbarPill');
+    var activeBtn = document.querySelector('.tab-btn[data-go="' + state.activeTab + '"]');
+    if (!pill || !activeBtn) return;
+    if (instant) pill.style.transition = 'none';
+    pill.style.width = activeBtn.offsetWidth + 'px';
+    pill.style.transform = 'translateX(' + (activeBtn.offsetLeft - 6) + 'px)';
+    if (instant) {
+      void pill.offsetWidth;
+      pill.style.transition = '';
+    }
+  }
+
+  /* ---------------- 卡片轻量错峰入场 ---------------- */
+  function animateViewCards(viewSelector) {
+    if (prefersReducedMotion()) return;
+    var view = $(viewSelector);
+    if (!view) return;
+    var items = Array.prototype.slice.call(view.querySelectorAll('.glass-card, .stat-tile, .item-card')).slice(0, 10);
+    items.forEach(function (el) {
+      el.classList.remove('is-shown');
+      el.classList.add('stagger-item');
+      el.style.transitionDelay = '0ms';
+    });
+    void view.offsetWidth;
+    requestAnimationFrame(function () {
+      items.forEach(function (el, idx) {
+        el.style.transitionDelay = (idx * 45) + 'ms';
+        el.classList.add('is-shown');
+      });
+    });
+  }
+
+  /* ---------------- 充电估算 & .ics 日历提醒 ---------------- */
+  function estimateChargeMinutes(c) {
+    var v = state.meta.vehicle;
+    var nomWh = (v.voltage || 48) * (v.capacityAh || 20);
+    var usableWh = nomWh * (v.chemistry === 'lithium' ? 0.92 : 0.82);
+    var dod = c.openKm > 0
+      ? clamp(c.openKm / Math.max(10, c.basePredictedCycleKm), 0.15, 0.95)
+      : 0.55;
+    var needWh = usableWh * dod;
+
+    var avgNetW = 0;
+    var speedSource = '按电池规格估算';
+    if (c.allCurves.length) {
+      var speeds = c.allCurves.map(function (it) {
+        var durH = Math.max(0.25, (it.curve.durationMin || 180) / 60);
+        return (it.curve.metrics && it.curve.metrics.netWh ? it.curve.metrics.netWh : 300) / durH;
+      }).filter(function (w) { return w >= 40 && w <= 600; });
+      if (speeds.length) {
+        avgNetW = speeds.reduce(function (a, b) { return a + b; }, 0) / speeds.length;
+        speedSource = '参考近 ' + speeds.length + ' 次曲线均速 (~' + Math.round(avgNetW) + 'W)';
+      }
+    }
+    if (!avgNetW) avgNetW = clamp(nomWh * 0.145, 75, 280);
+
+    var rawMin = (needWh / avgNetW) * 60 + (v.chemistry === 'lithium' ? 15 : 30);
+    var estMin = Math.round(clamp(rawMin, 30, 600) / 5) * 5;
+    return {
+      estMin: estMin,
+      dodPct: Math.round(dod * 100),
+      needWh: Math.round(needWh),
+      speedSource: speedSource
+    };
+  }
+
+  function toIcsUtc(dateObj) {
+    return dateObj.getUTCFullYear()
+      + pad(dateObj.getUTCMonth() + 1)
+      + pad(dateObj.getUTCDate()) + 'T'
+      + pad(dateObj.getUTCHours())
+      + pad(dateObj.getUTCMinutes())
+      + pad(dateObj.getUTCSeconds()) + 'Z';
+  }
+
+  function downloadChargeIcs(ac) {
+    if (!ac) return;
+    var start = new Date(ac.estEndAt);
+    var end = new Date(ac.estEndAt + 10 * 60000);
+    var now = new Date();
+    var vName = (state.meta.vehicle && state.meta.vehicle.name) || '电瓶车';
+    var uid = 'scooter-charge-' + ac.startedAt + '@scooter-range.local';
+    var desc = vName + '于 ' + fmtClock(ac.startedAt) + ' 开始充电（预计 ' + fmtShortDur(ac.estDurationMin) + '），请及时拔电防止电瓶过充鼓包。' + (ac.note ? (' 备注：' + ac.note) : '');
+    var lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//ScooterRangeLog//CN',
+      'CALSCALE:GREGORIAN',
+      'BEGIN:VEVENT',
+      'UID:' + uid,
+      'DTSTAMP:' + toIcsUtc(now),
+      'DTSTART:' + toIcsUtc(start),
+      'DTEND:' + toIcsUtc(end),
+      'SUMMARY:⚡ ' + vName + '预计已充满，记得拔电防过充',
+      'DESCRIPTION:' + desc.replace(/\r?\n/g, ' '),
+      'BEGIN:VALARM',
+      'TRIGGER:-PT5M',
+      'ACTION:DISPLAY',
+      'DESCRIPTION:还有 5 分钟预计充满，准备拔电',
+      'END:VALARM',
+      'BEGIN:VALARM',
+      'TRIGGER:PT0M',
+      'ACTION:DISPLAY',
+      'DESCRIPTION:电瓶车预计已充满，请及时拔电',
+      'END:VALARM',
+      'END:VEVENT',
+      'END:VCALENDAR'
+    ];
+    var blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = '电瓶车拔电提醒.ics';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 400);
+    showToast('已生成拔电提醒（预计 ' + fmtClock(ac.estEndAt) + '），请在日历弹窗点「添加」');
+  }
+
+  function syncChargeTicker() {
+    if (state.chargeTickTimer) {
+      clearInterval(state.chargeTickTimer);
+      state.chargeTickTimer = null;
+    }
+    if (state.meta && state.meta.activeCharge) {
+      state.chargeTickTimer = setInterval(function () {
+        if (state.activeTab === 'home' && state.meta.activeCharge) {
+          renderHome(compute(), 'smooth');
+        }
+      }, 15000);
+    }
+  }
+
   /* ---------------- 渲染顶部与首页 ---------------- */
   function renderHeader() {
     var v = state.meta.vehicle;
@@ -231,42 +535,110 @@
     $('#vehicleSpecLine').textContent = v.voltage + 'V ' + v.capacityAh + 'Ah ' + (chemMap[v.chemistry] || '铅酸电池') + ' · 离线智能诊断';
   }
 
-  function renderHome(c) {
+  function renderHome(c, gaugeAnimMode) {
+    // gaugeAnimMode: 'fromZero' | 'smooth' | undefined (defaults to 'smooth')
+    var fromZero = gaugeAnimMode === 'fromZero';
     var card = $('#heroGaugeCard');
-    var level = c.remainPct <= 20 ? 'low' : c.remainPct <= 42 ? 'warn' : 'ok';
-    card.setAttribute('data-level', level);
+    var ac = state.meta.activeCharge;
 
-    var arc = $('#gaugeArc');
-    var totalLen = 293.2;
-    arc.style.strokeDashoffset = String(totalLen * (1 - c.remainPct / 100));
-    arc.setAttribute('stroke', level === 'low' ? 'url(#gaugeGradLow)' : level === 'warn' ? 'url(#gaugeGradWarn)' : 'url(#gaugeGradOk)');
+    // 同步路况胶囊状态
+    var scKeys = c.scenario.keys;
+    $$('#homeScenarioBar .scenario-pill').forEach(function (btn) {
+      var k = btn.getAttribute('data-sc');
+      var on = k === 'normal' ? scKeys.length === 0 : scKeys.indexOf(k) !== -1;
+      btn.classList.toggle('is-active', on);
+    });
 
-    $('#heroRemainKm').textContent = fmtKm(c.remainKm);
-    $('#heroRemainPct').textContent = '约 ' + c.remainPct + '%';
-    $('#heroOpenKm').innerHTML = esc(fmtKm(c.openKm)) + '<small>km (' + c.openRides + '趟)</small>';
-    $('#heroPredKm').innerHTML = esc(fmtKm(c.predictedCycleKm)) + '<small>km</small>';
+    if (ac) {
+      // ===== 充电进行中双态表盘 =====
+      card.setAttribute('data-level', 'charging');
+      $('#homeScenarioBar').classList.add('hidden');
+      $('#chargingMetaBar').classList.remove('hidden');
+      $('#heroNormalCta').classList.add('hidden');
+      $('#heroChargingCta').classList.remove('hidden');
 
-    var badge = $('#heroStatusBadge');
-    if (level === 'low') badge.innerHTML = '<span class="dot"></span>余量偏低 · 建议尽快充电';
-    else if (level === 'warn') badge.innerHTML = '<span class="dot"></span>电量过半 · 留意下一趟行程';
-    else if (c.openRides === 0 && c.chargeCount > 0) badge.innerHTML = '<span class="dot"></span>本轮已就绪 · 满电待发';
-    else badge.innerHTML = '<span class="dot"></span>电量充沛 · 可安心出行';
+      var elapsedMin = Math.max(0, Math.round((Date.now() - ac.startedAt) / 60000));
+      var remainMin = Math.max(0, Math.round((ac.estEndAt - Date.now()) / 60000));
+      var progressFrac = clamp(elapsedMin / Math.max(1, ac.estDurationMin), 0, 1);
+      var estSoc = Math.round(ac.startRemainPct + (100 - ac.startRemainPct) * progressFrac);
+      var isDone = remainMin <= 0;
 
-    if (c.latestReport) {
-      $('#heroAgentLine').textContent = c.latestReport.headline;
-    } else if (c.allRides === 0) {
-      $('#heroAgentLine').textContent = '首次使用：当前按车辆标称 ' + fmtKm(c.predictedCycleKm) + ' km 预估，点下方快捷路线或「记录本次骑行」即可开始！';
+      $('#heroGaugeLabel').textContent = isDone ? '预计已充满' : '预计充满还需';
+      $('#heroGaugeUnit').textContent = isDone ? '建议及时拔电' : (remainMin >= 60 ? '小时:分钟' : '分钟');
+      $('#heroStatusBadge').innerHTML = isDone
+        ? '<span class="dot"></span>预计已充满 · 及时拔电防过充'
+        : '<span class="dot"></span>正在充电 · 预计 ' + fmtClock(ac.estEndAt) + ' 充满';
+
+      $('#heroKv1Label').textContent = '已充时长';
+      $('#heroOpenKm').innerHTML = esc(fmtShortDur(elapsedMin));
+      $('#heroKv2Label').textContent = '预计充满';
+      $('#heroPredKm').innerHTML = esc(fmtClock(ac.estEndAt)) + '<small>' + (isDone ? '已到点' : '准点提醒') + '</small>';
+      $('#heroAgentLine').textContent = isDone
+        ? '已达到预计充满时长！拔电后点下方「拔电结算并传曲线」，智能体将自动分析本次波形与电瓶健康度。'
+        : '充电计时后台持久保存（关闭 App 也不丢）。可点「加拔电提醒」同步到 iPhone 日历防过充。';
+      $('#chargingMetaText').textContent = '⚡ ' + fmtClock(ac.startedAt) + ' 开始 · 预计 ' + fmtShortDur(ac.estDurationMin) + (ac.note ? (' · ' + ac.note) : '');
+
+      animateHeroGauge({
+        targetPct: estSoc,
+        targetVal: remainMin,
+        level: 'charging',
+        fromZero: fromZero,
+        formatVal: function (v) {
+          var m = Math.max(0, Math.round(v));
+          return m <= 0 ? '已满' : fmtCountdownClock(m);
+        },
+        formatPct: function (p) { return '已充约 ' + p + '%'; }
+      });
     } else {
-      $('#heroAgentLine').textContent = '当前依据「' + c.predSource + '」估算剩余续航；充完电点右上角「传曲线」解锁精准诊断。';
+      // ===== 正常续航预估表盘 =====
+      var level = c.remainPct <= 20 ? 'low' : c.remainPct <= 42 ? 'warn' : 'ok';
+      card.setAttribute('data-level', level);
+      $('#homeScenarioBar').classList.remove('hidden');
+      $('#chargingMetaBar').classList.add('hidden');
+      $('#heroNormalCta').classList.remove('hidden');
+      $('#heroChargingCta').classList.add('hidden');
+
+      $('#heroGaugeLabel').textContent = scKeys.length ? '折算剩余续航' : '预计剩余续航';
+      $('#heroGaugeUnit').textContent = '公里 (km)';
+      $('#heroKv1Label').textContent = '本轮已骑行';
+      $('#heroOpenKm').innerHTML = esc(fmtKm(c.openKm)) + '<small>km (' + c.openRides + '趟)</small>';
+      $('#heroKv2Label').textContent = scKeys.length ? '折算满程' : '本轮预测满程';
+      $('#heroPredKm').innerHTML = esc(fmtKm(c.predictedCycleKm)) + '<small>km</small>';
+
+      var badge = $('#heroStatusBadge');
+      if (level === 'low') badge.innerHTML = '<span class="dot"></span>余量偏低 · 建议尽快充电';
+      else if (level === 'warn') badge.innerHTML = '<span class="dot"></span>电量过半 · 留意下一趟行程';
+      else if (c.openRides === 0 && c.chargeCount > 0) badge.innerHTML = '<span class="dot"></span>本轮已就绪 · 满电待发';
+      else badge.innerHTML = '<span class="dot"></span>电量充沛 · 可安心出行';
+
+      if (scKeys.length) {
+        $('#heroAgentLine').textContent = '已按「' + c.scenario.labels.join(' + ') + '」实时折算续航（×' + Math.round(c.scenario.factor * 100) + '%），下方路线状态灯已同步更新。';
+      } else if (c.latestReport) {
+        $('#heroAgentLine').textContent = c.latestReport.headline;
+      } else if (c.allRides === 0) {
+        $('#heroAgentLine').textContent = '首次使用：当前按车辆标称 ' + fmtKm(c.predictedCycleKm) + ' km 预估，点下方快捷路线或「记录本次骑行」即可开始！';
+      } else {
+        $('#heroAgentLine').textContent = '当前依据「' + c.predSource + '」估算剩余续航；充完电点右上角「传曲线」解锁精准诊断。';
+      }
+
+      animateHeroGauge({
+        targetPct: c.remainPct,
+        targetVal: c.remainKm,
+        level: level,
+        fromZero: fromZero,
+        formatVal: function (v) { return fmtKm(v); },
+        formatPct: function (p) { return '约 ' + p + '%'; }
+      });
     }
 
-    // 常用路线快捷网格（带场景图标）
+    // 常用路线快捷网格（带场景图标 + 实时「能跑完吗？」状态指示灯）
     $('#homeRouteGrid').innerHTML = state.meta.routes.map(function (rt) {
+      var feas = routeFeasibility(rt, c.remainKm);
       return '<button class="route-chip" type="button" data-quick-route="' + esc(rt.id) + '">'
         + '<div class="route-head"><span class="route-ico">' + routeIconSvg(rt.icon) + '</span>'
         + '<span class="route-chip-name">' + esc(rt.label) + '</span></div>'
         + '<div class="route-chip-foot">'
-        + '<span class="route-chip-note">' + esc(rt.note || '轻点快记') + '</span>'
+        + '<span class="route-feas ' + feas.cls + '"><i></i>' + feas.text + '</span>'
         + '<span class="route-chip-km">+' + esc(fmtKm(rt.km)) + ' km</span>'
         + '</div>'
         + '</button>';
@@ -353,7 +725,7 @@
 
     var cList = $('#chargesList');
     if (!c.chargeCount) {
-      cList.innerHTML = '<div class="glass-card empty-state">还没有充电结算记录。去充电时点「充电结算」，本轮骑行会自动汇总并清零。</div>';
+      cList.innerHTML = '<div class="glass-card empty-state">还没有充电结算记录。去充电时点「去充电 / 结算」，本轮骑行会自动汇总并清零。</div>';
     } else {
       var revCharges = c.chargeList.slice().reverse();
       cList.innerHTML = revCharges.map(function (ch) {
@@ -376,7 +748,6 @@
             + (ch.curve.report.whPerKm ? (' · 电耗 ' + ch.curve.report.whPerKm + ' Wh/km') : '') + '</div>';
         }
 
-        // 可展开的本轮骑行明细抽屉
         var expanded = !!state.expandedChargeIds[ch.id];
         var drawerHtml = '';
         if (expanded && ch.rides.length) {
@@ -413,46 +784,55 @@
     }
   }
 
-  /* ---------------- 渲染智能分析页与可交互多维图表 ---------------- */
+  /* ---------------- 渲染智能分析页与滚动触发动效 ---------------- */
   function renderAnalyze(c) {
+    renderSohCard(c, !!state.animatedCards.soh);
+    renderOverlayCurvesChart(c, !!state.animatedCards.overlay);
+    renderRangeTrendChart(c, !!state.animatedCards.range);
+    renderEnergyTrendChart(c, !!state.animatedCards.energy);
+  }
+
+  function renderSohCard(c, isRevealed) {
     var sohBox = $('#sohBody');
     var gradeBadge = $('#sohGradeBadge');
     if (!c.latestReport) {
       gradeBadge.textContent = '待上传曲线';
+      gradeBadge.className = 'badge badge-open';
       sohBox.innerHTML = '<div class="chart-empty">上传至少 1 张充电功率曲线截图后，本地智能体将自动评估电瓶健康度（SOH）并拆解四维指标。</div>';
-    } else {
-      var rp = c.latestReport;
-      var bd = rp.breakdown;
-      gradeBadge.textContent = rp.healthGrade + ' · ' + rp.healthScore + '分';
-      gradeBadge.className = 'badge ' + (rp.healthScore >= 82 ? 'badge-good' : 'badge-warn');
-      var circ = 2 * Math.PI * 44;
-      var offset = circ * (1 - rp.healthScore / 100);
-      sohBox.innerHTML = '<div class="soh-grid">'
-        + '<div class="soh-ring-box">'
-        + '<svg viewBox="0 0 100 100">'
-        + '<defs><linearGradient id="sohRingGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#10b981"/></linearGradient></defs>'
-        + '<circle cx="50" cy="50" r="44" fill="none" stroke="currentColor" stroke-opacity="0.14" stroke-width="9"/>'
-        + '<circle cx="50" cy="50" r="44" fill="none" stroke="url(#sohRingGrad)" stroke-width="9" stroke-linecap="round" stroke-dasharray="' + circ.toFixed(1) + '" stroke-dashoffset="' + offset.toFixed(1) + '"/>'
-        + '</svg>'
-        + '<div class="soh-ring-text"><strong>' + rp.healthScore + '</strong><span>SOH 评分</span></div>'
-        + '</div>'
-        + '<div class="dim-bars">'
-        + dimRow('曲线完整度', bd.curve)
-        + dimRow('浮充健康度', bd.floatHealth)
-        + dimRow('容量补能比', bd.capacity)
-        + dimRow('续航保持率', bd.trend)
-        + '</div></div>'
-        + '<div class="agent-tip-box" style="margin-top:12px">🔋 ' + esc(rp.tip) + '</div>';
+      return;
     }
+    var rp = c.latestReport;
+    var bd = rp.breakdown;
+    gradeBadge.textContent = rp.healthGrade + ' · ' + rp.healthScore + '分';
+    gradeBadge.className = 'badge ' + (rp.healthScore >= 82 ? 'badge-good' : 'badge-warn');
+    var circ = 2 * Math.PI * 44;
+    var targetOffset = circ * (1 - rp.healthScore / 100);
+    var initOffset = (isRevealed || prefersReducedMotion()) ? targetOffset : circ;
+    var initScore = (isRevealed || prefersReducedMotion()) ? rp.healthScore : 0;
 
-    renderOverlayCurvesChart(c);
-    renderRangeTrendChart(c);
-    renderEnergyTrendChart(c);
+    sohBox.innerHTML = '<div class="soh-grid">'
+      + '<div class="soh-ring-box">'
+      + '<svg viewBox="0 0 100 100">'
+      + '<defs><linearGradient id="sohRingGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#10b981"/></linearGradient></defs>'
+      + '<circle cx="50" cy="50" r="44" fill="none" stroke="currentColor" stroke-opacity="0.14" stroke-width="9"/>'
+      + '<circle id="sohRingProgress" class="soh-ring-progress" cx="50" cy="50" r="44" fill="none" stroke="url(#sohRingGrad)" stroke-width="9" stroke-linecap="round" stroke-dasharray="' + circ.toFixed(1) + '" stroke-dashoffset="' + initOffset.toFixed(1) + '" data-target-offset="' + targetOffset.toFixed(1) + '" data-circ="' + circ.toFixed(1) + '"/>'
+      + '</svg>'
+      + '<div class="soh-ring-text"><strong id="sohScoreNum" data-target-score="' + rp.healthScore + '">' + initScore + '</strong><span>SOH 评分</span></div>'
+      + '</div>'
+      + '<div class="dim-bars">'
+      + dimRow('曲线完整度', bd.curve, isRevealed, 0)
+      + dimRow('浮充健康度', bd.floatHealth, isRevealed, 1)
+      + dimRow('容量补能比', bd.capacity, isRevealed, 2)
+      + dimRow('续航保持率', bd.trend, isRevealed, 3)
+      + '</div></div>'
+      + '<div class="agent-tip-box" style="margin-top:12px">🔋 ' + esc(rp.tip) + '</div>';
   }
 
-  function dimRow(label, score) {
+  function dimRow(label, score, isRevealed, idx) {
+    var pct = clamp(score, 0, 100);
+    var initW = (isRevealed || prefersReducedMotion()) ? pct : 0;
     return '<div class="dim-row"><span>' + esc(label) + '</span>'
-      + '<div class="dim-track"><div class="dim-fill" style="width:' + Math.max(0, Math.min(100, score)) + '%"></div></div>'
+      + '<div class="dim-track"><div class="dim-fill" data-target-w="' + pct + '" style="width:' + initW + '%;transition-delay:' + (idx * 75) + 'ms"></div></div>'
       + '<span>' + score + '</span></div>';
   }
 
@@ -464,7 +844,25 @@
     return m * p;
   }
 
-  function renderOverlayCurvesChart(c) {
+  function primeStrokeDrawPaths(container, isRevealed) {
+    if (!container) return;
+    var paths = Array.prototype.slice.call(container.querySelectorAll('.curve-draw-path'));
+    paths.forEach(function (p) {
+      var len = 0;
+      try { len = p.getTotalLength() || 600; } catch (e) { len = 600; }
+      p.setAttribute('data-len', len.toFixed(1));
+      p.style.strokeDasharray = len.toFixed(1);
+      if (isRevealed || prefersReducedMotion()) {
+        p.style.transition = 'none';
+        p.style.strokeDashoffset = '0';
+      } else {
+        p.style.transition = 'none';
+        p.style.strokeDashoffset = len.toFixed(1);
+      }
+    });
+  }
+
+  function renderOverlayCurvesChart(c, isRevealed) {
     var box = $('#overlayCurvesChart');
     var leg = $('#overlayCurvesLegend');
     var dbar = $('#overlayDetailBar');
@@ -473,6 +871,7 @@
       box.innerHTML = '<div class="chart-empty">上传充电曲线后，这里会按真实时间轴（分钟）叠加历次功率波形，方便对比恒流时长和浮充变化。</div>';
       leg.innerHTML = '';
       dbar.classList.remove('show');
+      state.overlayMeta = null;
       return;
     }
 
@@ -504,54 +903,39 @@
       svg += '<text x="' + gx(mVal) + '" y="' + (H - 10) + '" text-anchor="middle" font-size="10.5" fill="var(--muted)">' + (mVal >= 60 ? (Math.round(mVal / 6) / 10 + 'h') : (mVal + 'm')) + '</text>';
     }
 
-    // 探针竖线（点击曲线图查看某分钟瞬时功率对比）
-    var probeMin = state.overlayProbeFrac != null ? Math.round(state.overlayProbeFrac * maxMin) : null;
-    if (probeMin != null) {
-      var px = gx(probeMin);
-      svg += '<line x1="' + px + '" y1="' + T + '" x2="' + px + '" y2="' + (T + ph) + '" stroke="var(--accent)" stroke-width="1.3" stroke-dasharray="3 3"/>';
-    }
-
-    var probeItems = [];
+    var metaSeries = [];
+    var drawIdx = 0;
     recent.forEach(function (it, idx) {
       if (state.hiddenOverlayKeys[it.key] && visible.length) return;
       var col = palette[idx % palette.length];
       var samples = it.curve.samples;
       var dur = it.curve.durationMin;
       var mx = it.curve.maxPowerW;
-      var pts = samples.map(function (v, i) {
+      var dStr = samples.map(function (v, i) {
         var tMin = (i / (samples.length - 1)) * dur;
-        return gx(tMin).toFixed(1) + ',' + gy(v * mx).toFixed(1);
+        return (i === 0 ? 'M' : 'L') + gx(tMin).toFixed(1) + ' ' + gy(v * mx).toFixed(1);
       }).join(' ');
       var isLatest = idx === recent.length - 1;
-      svg += '<polyline fill="none" stroke="' + col + '" stroke-width="' + (isLatest ? '2.8' : '2') + '" stroke-opacity="' + (isLatest ? '1' : '0.78') + '" stroke-linejoin="round" points="' + pts + '"/>';
-
-      if (probeMin != null && probeMin <= dur) {
-        var f = (probeMin / Math.max(1, dur)) * (samples.length - 1);
-        var i0 = Math.floor(f), i1 = Math.min(samples.length - 1, i0 + 1);
-        var wNow = Math.round((samples[i0] * (1 - (f - i0)) + samples[i1] * (f - i0)) * mx);
-        svg += '<circle cx="' + gx(probeMin).toFixed(1) + '" cy="' + gy(wNow).toFixed(1) + '" r="4.5" fill="' + col + '" stroke="#fff" stroke-width="1.5"/>';
-        probeItems.push('<span style="color:' + col + ';font-weight:750">' + esc(it.shortLabel) + ' ' + wNow + 'W</span>');
-      }
+      svg += '<path class="curve-draw-path" data-draw-idx="' + drawIdx + '" fill="none" stroke="' + col + '" stroke-width="' + (isLatest ? '2.8' : '2') + '" stroke-opacity="' + (isLatest ? '1' : '0.82') + '" stroke-linejoin="round" stroke-linecap="round" d="' + dStr + '"/>';
+      metaSeries.push({
+        shortLabel: it.shortLabel,
+        col: col,
+        samples: samples,
+        dur: dur,
+        mx: mx
+      });
+      drawIdx++;
     });
 
-    box.innerHTML = '<svg id="overlaySvg" viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;cursor:crosshair">' + svg + '</svg>';
-    var svgEl = $('#overlaySvg');
-    if (svgEl) {
-      svgEl.addEventListener('click', function (ev) {
-        var rect = svgEl.getBoundingClientRect();
-        var relX = ((ev.clientX - rect.left) / rect.width) * W;
-        var frac = Math.max(0, Math.min(1, (relX - L) / pw));
-        state.overlayProbeFrac = frac;
-        renderOverlayCurvesChart(compute());
-      });
-    }
+    // 独立 60fps 探针层（手指拖动不重绘曲线、不重触发动画）
+    svg += '<g id="overlayProbeGroup" pointer-events="none"></g>';
 
-    if (probeMin != null && probeItems.length) {
-      dbar.innerHTML = '<span>⏱ 充电第 <b>' + Analyzer.formatDur(probeMin) + '</b></span><div style="display:flex;gap:10px;flex-wrap:wrap">' + probeItems.join('') + '</div>';
-      dbar.classList.add('show');
-    } else {
-      dbar.classList.remove('show');
-    }
+    box.innerHTML = '<svg id="overlaySvg" class="overlay-svg" viewBox="0 0 ' + W + ' ' + H + '">' + svg + '</svg>';
+    state.overlayMeta = { W: W, H: H, L: L, T: T, pw: pw, ph: ph, maxMin: maxMin, maxW: maxW, series: metaSeries };
+
+    primeStrokeDrawPaths(box, isRevealed);
+    bindOverlayScrubbing();
+    updateOverlayProbe(state.overlayProbeFrac);
 
     leg.innerHTML = recent.map(function (it, idx) {
       var col = palette[idx % palette.length];
@@ -563,7 +947,82 @@
     }).join('');
   }
 
-  function renderRangeTrendChart(c) {
+  function updateOverlayProbe(frac) {
+    var meta = state.overlayMeta;
+    var pg = $('#overlayProbeGroup');
+    var dbar = $('#overlayDetailBar');
+    if (!meta || !pg || !dbar) return;
+
+    if (frac == null || !isFinite(frac)) {
+      pg.innerHTML = '';
+      dbar.classList.remove('show');
+      return;
+    }
+    var probeMin = Math.round(clamp(frac, 0, 1) * meta.maxMin);
+    var gx = function (min) { return meta.L + (min / meta.maxMin) * meta.pw; };
+    var gy = function (w) { return meta.T + meta.ph * (1 - w / meta.maxW); };
+    var px = gx(probeMin);
+
+    var html = '<line x1="' + px.toFixed(1) + '" y1="' + meta.T + '" x2="' + px.toFixed(1) + '" y2="' + (meta.T + meta.ph) + '" stroke="var(--accent)" stroke-width="1.4" stroke-dasharray="3 3"/>';
+    var items = [];
+    meta.series.forEach(function (sr) {
+      if (probeMin <= sr.dur) {
+        var f = (probeMin / Math.max(1, sr.dur)) * (sr.samples.length - 1);
+        var i0 = Math.floor(f), i1 = Math.min(sr.samples.length - 1, i0 + 1);
+        var wNow = Math.round((sr.samples[i0] * (1 - (f - i0)) + sr.samples[i1] * (f - i0)) * sr.mx);
+        var py = gy(wNow);
+        html += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="7" fill="' + sr.col + '" fill-opacity="0.22"/>'
+          + '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="4.3" fill="' + sr.col + '" stroke="#fff" stroke-width="1.6"/>';
+        items.push('<span style="color:' + sr.col + ';font-weight:750">' + esc(sr.shortLabel) + ' ' + wNow + 'W</span>');
+      }
+    });
+    pg.innerHTML = html;
+
+    if (items.length) {
+      dbar.innerHTML = '<span>⏱ 第 <b>' + Analyzer.formatDur(probeMin) + '</b></span><div style="display:flex;gap:10px;flex-wrap:wrap">' + items.join('') + '</div>';
+      dbar.classList.add('show');
+    } else {
+      dbar.innerHTML = '<span>⏱ 第 <b>' + Analyzer.formatDur(probeMin) + '</b> · 此时已结束充电</span>';
+      dbar.classList.add('show');
+    }
+  }
+
+  function bindOverlayScrubbing() {
+    var svgEl = $('#overlaySvg');
+    if (!svgEl || !state.overlayMeta) return;
+    var scrubbing = false;
+
+    function probeFromClientX(clientX) {
+      var meta = state.overlayMeta;
+      if (!meta) return;
+      var rect = svgEl.getBoundingClientRect();
+      if (!rect.width) return;
+      var relX = ((clientX - rect.left) / rect.width) * meta.W;
+      var frac = clamp((relX - meta.L) / meta.pw, 0, 1);
+      state.overlayProbeFrac = frac;
+      updateOverlayProbe(frac);
+    }
+
+    svgEl.addEventListener('pointerdown', function (ev) {
+      scrubbing = true;
+      try { svgEl.setPointerCapture(ev.pointerId); } catch (e) {}
+      probeFromClientX(ev.clientX);
+    });
+    svgEl.addEventListener('pointermove', function (ev) {
+      if (!scrubbing) return;
+      if (ev.cancelable) ev.preventDefault();
+      probeFromClientX(ev.clientX);
+    });
+    function stopScrub(ev) {
+      if (!scrubbing) return;
+      scrubbing = false;
+      try { svgEl.releasePointerCapture(ev.pointerId); } catch (e) {}
+    }
+    svgEl.addEventListener('pointerup', stopScrub);
+    svgEl.addEventListener('pointercancel', stopScrub);
+  }
+
+  function renderRangeTrendChart(c, isRevealed) {
     var box = $('#rangeTrendChart');
     var dbar = $('#rangeDetailBar');
     var list = c.chargeList.filter(function (ch) { return ch.sum > 0; });
@@ -576,6 +1035,7 @@
     var slot = 64, L = 40, R = 16, T = 24, B = 32, ph = 176;
     var W = Math.max(320, L + R + slot * list.length);
     var H = T + ph + B;
+    var baseY = T + ph;
     var y = function (v) { return T + ph * (1 - v / maxV); };
 
     var s = '<defs>'
@@ -592,21 +1052,26 @@
       s += '<line x1="' + L + '" y1="' + ay + '" x2="' + (W - R) + '" y2="' + ay + '" stroke="#0ea5e9" stroke-width="1.3" stroke-dasharray="5 4"/>'
         + '<text x="' + (W - R - 2) + '" y="' + (ay - 5) + '" text-anchor="end" font-size="10" fill="var(--accent-deep)">满放均值 ' + fmtKm(c.avgCharge) + ' km</text>';
     }
-    var linePts = [];
+    var lineSegs = [];
     list.forEach(function (ch, i) {
       var cx = L + i * slot + slot / 2;
       var topY = y(ch.sum);
-      var bh = Math.max(2, T + ph - topY);
+      var bh = Math.max(2, baseY - topY);
       var sel = state.selectedRangeIdx === i;
-      linePts.push(cx.toFixed(1) + ',' + topY.toFixed(1));
+      var delay = i * 55;
+      lineSegs.push((i === 0 ? 'M' : 'L') + cx.toFixed(1) + ' ' + topY.toFixed(1));
       s += '<g class="bar-hit" data-range-bar="' + i + '" style="cursor:pointer">'
-        + '<rect x="' + (cx - 17) + '" y="' + topY + '" width="34" height="' + bh + '" rx="7" fill="' + (ch.isShallow ? 'url(#rngBarShallow)' : 'url(#rngBarG)') + '"' + (sel ? ' stroke="var(--ink)" stroke-width="1.8"' : '') + '/>'
-        + '<text x="' + cx + '" y="' + (topY - 6) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--ink)">' + fmtKm(ch.sum) + '</text>'
+        + '<g transform="translate(' + cx.toFixed(1) + ',' + baseY + ')">'
+        + '<g class="bar-grow" style="transition-delay:' + delay + 'ms">'
+        + '<rect x="-17" y="' + (-bh).toFixed(1) + '" width="34" height="' + bh.toFixed(1) + '" rx="7" fill="' + (ch.isShallow ? 'url(#rngBarShallow)' : 'url(#rngBarG)') + '"' + (sel ? ' stroke="var(--ink)" stroke-width="1.8"' : '') + '/>'
+        + '</g></g>'
+        + '<text class="bar-val-lbl" style="transition-delay:' + (delay + 120) + 'ms" x="' + cx + '" y="' + (topY - 6) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--ink)">' + fmtKm(ch.sum) + '</text>'
         + '<text x="' + cx + '" y="' + (H - 10) + '" text-anchor="middle" font-size="11" fill="var(--muted)">第' + ch.index + '次</text>'
         + '</g>';
     });
-    s += '<polyline fill="none" stroke="#0284c7" stroke-width="2" pointer-events="none" points="' + linePts.join(' ') + '"/>';
-    box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;' + (list.length > 5 ? 'min-width:' + W + 'px;' : '') + 'height:auto;display:block">' + s + '</svg>';
+    s += '<path class="curve-draw-path" data-draw-idx="1" fill="none" stroke="#0284c7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none" d="' + lineSegs.join(' ') + '"/>';
+    box.innerHTML = '<svg class="' + (isRevealed ? 'chart-in' : '') + '" viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;' + (list.length > 5 ? 'min-width:' + W + 'px;' : '') + 'height:auto;display:block">' + s + '</svg>';
+    primeStrokeDrawPaths(box, isRevealed);
 
     if (state.selectedRangeIdx != null && list[state.selectedRangeIdx]) {
       var selCh = list[state.selectedRangeIdx];
@@ -619,7 +1084,7 @@
     }
   }
 
-  function renderEnergyTrendChart(c) {
+  function renderEnergyTrendChart(c, isRevealed) {
     var box = $('#energyTrendChart');
     var dbar = $('#energyDetailBar');
     var list = c.allCurves.slice(-8);
@@ -632,6 +1097,7 @@
     var slot = 68, L = 44, R = 16, T = 24, B = 34, ph = 168;
     var W = Math.max(320, L + R + slot * list.length);
     var H = T + ph + B;
+    var baseY = T + ph;
     var y = function (v) { return T + ph * (1 - v / maxWh); };
 
     var s = '<defs><linearGradient id="whBarG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.35"/></linearGradient></defs>';
@@ -644,17 +1110,21 @@
       var cx = L + i * slot + slot / 2;
       var wh = it.curve.metrics.netWh || 0;
       var topY = y(wh);
-      var bh = Math.max(2, T + ph - topY);
+      var bh = Math.max(2, baseY - topY);
       var sel = state.selectedEnergyIdx === i;
+      var delay = i * 55;
       var whkm = it.curve.report && it.curve.report.whPerKm ? (it.curve.report.whPerKm + 'Wh/km') : '';
       s += '<g data-energy-bar="' + i + '" style="cursor:pointer">'
-        + '<rect x="' + (cx - 17) + '" y="' + topY + '" width="34" height="' + bh + '" rx="7" fill="url(#whBarG)"' + (sel ? ' stroke="var(--ink)" stroke-width="1.8"' : '') + '/>'
-        + '<text x="' + cx + '" y="' + (topY - 6) + '" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--ink)">' + wh + 'Wh</text>'
+        + '<g transform="translate(' + cx.toFixed(1) + ',' + baseY + ')">'
+        + '<g class="bar-grow" style="transition-delay:' + delay + 'ms">'
+        + '<rect x="-17" y="' + (-bh).toFixed(1) + '" width="34" height="' + bh.toFixed(1) + '" rx="7" fill="url(#whBarG)"' + (sel ? ' stroke="var(--ink)" stroke-width="1.8"' : '') + '/>'
+        + '</g></g>'
+        + '<text class="bar-val-lbl" style="transition-delay:' + (delay + 120) + 'ms" x="' + cx + '" y="' + (topY - 6) + '" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--ink)">' + wh + 'Wh</text>'
         + '<text x="' + cx + '" y="' + (H - 13) + '" text-anchor="middle" font-size="10.5" fill="var(--muted)">' + esc(it.shortLabel) + '</text>'
         + (whkm ? '<text x="' + cx + '" y="' + (H - 2) + '" text-anchor="middle" font-size="9" fill="var(--accent-deep)">' + esc(whkm) + '</text>' : '')
         + '</g>';
     });
-    box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;' + (list.length > 5 ? 'min-width:' + W + 'px;' : '') + 'height:auto;display:block">' + s + '</svg>';
+    box.innerHTML = '<svg class="' + (isRevealed ? 'chart-in' : '') + '" viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;' + (list.length > 5 ? 'min-width:' + W + 'px;' : '') + 'height:auto;display:block">' + s + '</svg>';
 
     if (state.selectedEnergyIdx != null && list[state.selectedEnergyIdx]) {
       var item = list[state.selectedEnergyIdx];
@@ -667,6 +1137,112 @@
     } else {
       dbar.classList.remove('show');
     }
+  }
+
+  /* ---------------- 智能分析页：切页重置 + 滑入视野触发动效 ---------------- */
+  function playAnalyzeCardAnim(key) {
+    if (state.animatedCards[key]) return;
+    state.animatedCards[key] = true;
+
+    if (key === 'soh') {
+      var ring = $('#sohRingProgress');
+      var scoreEl = $('#sohScoreNum');
+      if (ring) {
+        var targetOff = ring.getAttribute('data-target-offset');
+        requestAnimationFrame(function () {
+          ring.style.strokeDashoffset = targetOff;
+        });
+      }
+      $$('#sohBody .dim-fill').forEach(function (el) {
+        var tw = el.getAttribute('data-target-w') || '0';
+        requestAnimationFrame(function () { el.style.width = tw + '%'; });
+      });
+      if (scoreEl) {
+        var targetScore = parseInt(scoreEl.getAttribute('data-target-score'), 10) || 0;
+        if (prefersReducedMotion()) {
+          scoreEl.textContent = targetScore;
+        } else {
+          if (state.sohAnimId) cancelAnimationFrame(state.sohAnimId);
+          var t0 = performance.now();
+          var step = function (now) {
+            var p = clamp((now - t0) / 760, 0, 1);
+            var ease = 1 - Math.pow(1 - p, 3);
+            scoreEl.textContent = Math.round(targetScore * ease);
+            if (p < 1) state.sohAnimId = requestAnimationFrame(step);
+            else state.sohAnimId = null;
+          };
+          state.sohAnimId = requestAnimationFrame(step);
+        }
+      }
+      return;
+    }
+
+    if (key === 'overlay') {
+      var paths = $$('#overlayCurvesChart .curve-draw-path');
+      requestAnimationFrame(function () {
+        paths.forEach(function (p, idx) {
+          p.style.transition = 'stroke-dashoffset 0.84s cubic-bezier(0.22, 1, 0.36, 1) ' + (idx * 95) + 'ms';
+          p.style.strokeDashoffset = '0';
+        });
+      });
+      return;
+    }
+
+    if (key === 'range') {
+      var rSvg = $('#rangeTrendChart svg');
+      if (rSvg) {
+        requestAnimationFrame(function () {
+          rSvg.classList.add('chart-in');
+          $$('#rangeTrendChart .curve-draw-path').forEach(function (p) {
+            p.style.transition = 'stroke-dashoffset 0.72s cubic-bezier(0.22, 1, 0.36, 1) 240ms';
+            p.style.strokeDashoffset = '0';
+          });
+        });
+      }
+      return;
+    }
+
+    if (key === 'energy') {
+      var eSvg = $('#energyTrendChart svg');
+      if (eSvg) {
+        requestAnimationFrame(function () { eSvg.classList.add('chart-in'); });
+      }
+    }
+  }
+
+  function armAnalyzeScrollAnimations() {
+    if (state.analyzeObserver) {
+      state.analyzeObserver.disconnect();
+      state.analyzeObserver = null;
+    }
+    state.animatedCards = {};
+    // 每次切入智能分析页，先将全部图形重新渲染为“待触发 0 态”
+    renderAnalyze(compute());
+
+    var cards = $$('#view-analyze [data-anim-card]');
+    if (!cards.length) return;
+
+    if (prefersReducedMotion() || typeof IntersectionObserver === 'undefined') {
+      cards.forEach(function (el) { playAnalyzeCardAnim(el.getAttribute('data-anim-card')); });
+      return;
+    }
+
+    state.analyzeObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          var key = entry.target.getAttribute('data-anim-card');
+          if (key) playAnalyzeCardAnim(key);
+          if (state.analyzeObserver) state.analyzeObserver.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.16, rootMargin: '0px 0px -30px 0px' });
+
+    // 等浏览器完成布局后再挂观测器，首屏内卡片会在下一帧立即触发，下方卡片滚到眼前时现场绘制
+    requestAnimationFrame(function () {
+      cards.forEach(function (el) {
+        if (state.analyzeObserver) state.analyzeObserver.observe(el);
+      });
+    });
   }
 
   /* ---------------- 渲染车辆设置页 ---------------- */
@@ -682,27 +1258,42 @@
     applyTheme(state.meta.theme || 'auto');
   }
 
-  function renderAll() {
+  function renderAll(gaugeAnimMode) {
     var c = compute();
     renderHeader();
-    renderHome(c);
+    renderHome(c, gaugeAnimMode || 'smooth');
     renderRecords(c);
     renderAnalyze(c);
+    syncChargeTicker();
   }
 
-  /* ---------------- 导航 ---------------- */
+  /* ---------------- 导航与切页动效总控 ---------------- */
   function switchTab(tab) {
     state.activeTab = tab;
     $$('.tab-view').forEach(function (el) { el.classList.toggle('is-active', el.getAttribute('data-tab') === tab); });
     $$('.tab-btn').forEach(function (btn) { btn.classList.toggle('is-active', btn.getAttribute('data-go') === tab); });
+    updateTabbarPill(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (tab === 'home') {
+      renderHome(compute(), 'fromZero');
+      animateViewCards('#view-home');
+    } else if (tab === 'analyze') {
+      armAnalyzeScrollAnimations();
+    } else if (tab === 'records') {
+      animateViewCards('#view-records');
+    } else if (tab === 'vehicle') {
+      animateViewCards('#view-vehicle');
+    }
   }
+
   function switchSeg(seg) {
     state.activeSeg = seg;
     $('#segRides').classList.toggle('is-active', seg === 'rides');
     $('#segCharges').classList.toggle('is-active', seg === 'charges');
     $('#recordsRidesPane').classList.toggle('hidden', seg !== 'rides');
     $('#recordsChargesPane').classList.toggle('hidden', seg !== 'charges');
+    animateViewCards(seg === 'rides' ? '#recordsRidesPane' : '#recordsChargesPane');
   }
 
   /* ---------------- 骑行增删改 ---------------- */
@@ -738,15 +1329,15 @@
     if (state.editRideId) {
       var r = byId(state.rides, state.editRideId);
       if (r) { r.time = time; r.km = km; r.note = note; }
-      persist(); renderAll(); closeModal('rideModal');
+      persist(); renderAll('smooth'); closeModal('rideModal');
       showToast('骑行记录已更新');
     } else {
       var rid = Store.newId('r');
       state.rides.push({ id: rid, time: time, km: km, note: note, chargeId: null });
-      persist(); renderAll(); closeModal('rideModal');
+      persist(); renderAll('smooth'); closeModal('rideModal');
       showToast('已记录 ' + fmtKm(km) + ' km', function () {
         state.rides = state.rides.filter(function (x) { return x.id !== rid; });
-        persist(); renderAll(); showToast('已撤销刚记录的骑行');
+        persist(); renderAll('smooth'); showToast('已撤销刚记录的骑行');
       });
     }
   }
@@ -756,14 +1347,14 @@
     if (!rt) return;
     var rid = Store.newId('r');
     state.rides.push({ id: rid, time: nowLocal(), km: rt.km, note: rt.label, chargeId: null });
-    persist(); renderAll();
+    persist(); renderAll('smooth');
     showToast('已一键记录「' + rt.label + '」' + fmtKm(rt.km) + ' km', function () {
       state.rides = state.rides.filter(function (x) { return x.id !== rid; });
-      persist(); renderAll(); showToast('已撤销该快捷打卡');
+      persist(); renderAll('smooth'); showToast('已撤销该快捷打卡');
     });
   }
 
-  /* ---------------- 充电结算与编辑 ---------------- */
+  /* ---------------- 充电管家（倒计时启动 + 结算 + 编辑） ---------------- */
   function syncPillGroup(containerSel, attr, valueOrArr) {
     $$(containerSel + ' .tag-pill').forEach(function (btn) {
       var v = btn.getAttribute(attr);
@@ -772,26 +1363,114 @@
     });
   }
 
-  function openSettleModal() {
+  function switchChargeModalMode(mode) {
+    state.chargeModalMode = mode;
+    $('#modeStartChargeBtn').classList.toggle('is-active', mode === 'start');
+    $('#modeSettleNowBtn').classList.toggle('is-active', mode === 'settle');
+    $('#chargeStartPane').classList.toggle('hidden', mode !== 'start');
+    $('#chargeSettlePane').classList.toggle('hidden', mode !== 'settle');
+    $('#settleModalTitle').textContent = mode === 'start' ? '开始充电 · 防过充倒计时' : '本次充电 · 结算续航';
+  }
+
+  function refreshStartEtaHint() {
+    var mins = clamp(parseInt($('#startChargeDurInput').value, 10) || 180, 15, 720);
+    var eta = Date.now() + mins * 60000;
+    $('#startChargeEtaHint').textContent = '⏱ 预计 ' + fmtEtaDayClock(eta) + ' 充满（耗时 ' + fmtShortDur(mins) + '）';
+  }
+
+  function openSettleModal(defaultMode, prefillNote) {
+    var c = compute();
     var open = state.rides.filter(function (r) { return !r.chargeId; });
-    if (!open.length) {
-      showToast('本轮还没有骑行记录，可直接点右上角「传曲线」或先记几趟骑行');
-      return;
-    }
-    var sum = open.reduce(function (a, r) { return a + r.km; }, 0);
+    var est = estimateChargeMinutes(c);
+
+    // 准备「刚开始充」面板
+    $('#startChargeEstimateBox').innerHTML = '<div class="agent-headline" style="margin-bottom:4px">智能估算需充 <b>' + fmtShortDur(est.estMin) + '</b>（约补入 ' + est.needWh + ' Wh）</div>'
+      + '<div style="font-size:12px;color:var(--muted)">'
+      + (c.openKm > 0 ? ('本轮已骑 ' + fmtKm(c.openKm) + ' km（约消耗 ' + est.dodPct + '% 电量）· ') : '本轮尚无骑行记录（按半电补能预估）· ')
+      + esc(est.speedSource) + '</div>';
+    $('#startChargeDurInput').value = est.estMin;
+    $('#startChargeNote').value = '';
+    refreshStartEtaHint();
+
+    // 准备「已经充完（结算）」面板，自动带入首页勾选的路况标签
     state.settleDepth = 'auto';
-    state.settleTags = [];
+    state.settleTags = c.scenario.envTags.slice();
     syncPillGroup('#settleDepthRow', 'data-depth', state.settleDepth);
     syncPillGroup('#settleTagsRow', 'data-env', state.settleTags);
-    $('#settleSummaryBox').innerHTML = '<div class="agent-headline" style="margin-bottom:4px">本轮共 ' + open.length + ' 趟骑行，合计 <b>' + fmtKm(sum) + ' km</b></div>'
-      + '<div style="font-size:12.5px;color:var(--muted)">结算后记为第 ' + (state.charges.length + 1) + ' 次充电，并清零开始新一轮。若只是顺手补电，选对应标签即可避免拉低满电均值。</div>';
-    $('#settleNote').value = '';
+    if (open.length) {
+      $('#settleSummaryBox').innerHTML = '<div class="agent-headline" style="margin-bottom:4px">本轮共 ' + open.length + ' 趟骑行，合计 <b>' + fmtKm(c.openKm) + ' km</b></div>'
+        + '<div style="font-size:12.5px;color:var(--muted)">结算后记为第 ' + (state.charges.length + 1) + ' 次充电并清零开始新一轮。'
+        + (state.settleTags.length ? ('已自动勾选首页路况：' + esc(state.settleTags.join('、')) + '。') : '若只是顺手补电，选对应标签可避免拉低满电均值。') + '</div>';
+      $('#settleWithCurveBtn').disabled = false;
+      $('#settleOnlyBtn').disabled = false;
+    } else {
+      $('#settleSummaryBox').innerHTML = '<div class="agent-headline" style="margin-bottom:4px">本轮暂无待结算的骑行记录</div>'
+        + '<div style="font-size:12.5px;color:var(--muted)">你可以切换到上方「刚开始充」开启防过充倒计时，或直接点右上角「传曲线」独立分析充电曲线。</div>';
+      $('#settleWithCurveBtn').disabled = true;
+      $('#settleOnlyBtn').disabled = true;
+    }
+    $('#settleNote').value = prefillNote || '';
+
+    var initialMode = defaultMode || (open.length ? 'start' : 'start');
+    switchChargeModalMode(initialMode);
     openModal('settleModal');
+  }
+
+  function startChargingCountdown(withCalendarAlarm) {
+    var mins = clamp(parseInt($('#startChargeDurInput').value, 10) || 180, 15, 720);
+    var note = $('#startChargeNote').value.trim().slice(0, 40);
+    var c = compute();
+    var now = Date.now();
+    state.meta.activeCharge = {
+      startedAt: now,
+      estDurationMin: mins,
+      estEndAt: now + mins * 60000,
+      startOpenKm: c.openKm,
+      startRemainPct: c.remainPct,
+      note: note
+    };
+    persist();
+    closeModal('settleModal');
+    renderAll('fromZero');
+    if (withCalendarAlarm) {
+      downloadChargeIcs(state.meta.activeCharge);
+    } else {
+      showToast('已开启充电倒计时，预计 ' + fmtClock(state.meta.activeCharge.estEndAt) + ' 充满');
+    }
+  }
+
+  function finishActiveCharge() {
+    var ac = state.meta.activeCharge;
+    if (!ac) return;
+    var elapsedMin = Math.max(1, Math.round((Date.now() - ac.startedAt) / 60000));
+    var preNote = '充电约 ' + fmtShortDur(elapsedMin) + (ac.note ? (' · ' + ac.note) : '');
+    var open = state.rides.filter(function (r) { return !r.chargeId; });
+    if (open.length) {
+      openSettleModal('settle', preNote.slice(0, 40));
+    } else {
+      state.meta.activeCharge = null;
+      persist();
+      renderAll('fromZero');
+      showToast('充电计时已结束，请选择本次充电曲线截图');
+      setTimeout(function () { triggerCurveUpload(null); }, 220);
+    }
+  }
+
+  function cancelActiveCharge() {
+    if (!state.meta.activeCharge) return;
+    if (!confirm('取消当前充电倒计时？不会影响已记录的骑行数据。')) return;
+    state.meta.activeCharge = null;
+    persist();
+    renderAll('fromZero');
+    showToast('已取消充电倒计时');
   }
 
   function executeSettle(thenUploadCurve) {
     var open = state.rides.filter(function (r) { return !r.chargeId; });
-    if (!open.length) return;
+    if (!open.length) {
+      showToast('本轮暂无骑行记录可结算');
+      return;
+    }
     var cid = Store.newId('c');
     var note = $('#settleNote').value.trim().slice(0, 40);
     state.charges.push({
@@ -803,7 +1482,8 @@
       curve: null
     });
     open.forEach(function (r) { r.chargeId = cid; });
-    persist(); renderAll(); closeModal('settleModal');
+    state.meta.activeCharge = null;
+    persist(); renderAll('fromZero'); closeModal('settleModal');
     if (thenUploadCurve) {
       showToast('已结算续航，请选择本次充电曲线截图');
       setTimeout(function () { triggerCurveUpload(cid); }, 220);
@@ -830,7 +1510,6 @@
     ch.depth = state.editChargeDepth;
     ch.tags = state.editChargeTags.slice();
     ch.note = $('#editChargeNote').value.trim().slice(0, 40);
-    // 若已附带曲线，按新标签/充电深度实时重算智能体报告
     if (ch.curve && ch.curve.metrics) {
       var c = compute();
       var prevKm = state.rides.filter(function (r) { return r.chargeId === ch.id; }).reduce(function (a, r) { return a + r.km; }, 0);
@@ -842,7 +1521,7 @@
         vehicle: state.meta.vehicle
       });
     }
-    persist(); renderAll(); closeModal('chargeEditModal');
+    persist(); renderAll('smooth'); closeModal('chargeEditModal');
     showToast('充电记录已更新');
   }
 
@@ -854,7 +1533,7 @@
     ms.forEach(function (r) { r.chargeId = null; });
     if (ch.curve && ch.curve.imageId) Store.deleteCurveImage(ch.curve.imageId);
     state.charges = state.charges.filter(function (x) { return x.id !== cid; });
-    persist(); renderAll(); showToast('已撤销结算');
+    persist(); renderAll('smooth'); showToast('已撤销结算');
   }
 
   /* ---------------- 充电曲线上传与本地智能体 ---------------- */
@@ -979,7 +1658,7 @@
       targetId = newCid;
     }
 
-    persist(); renderAll();
+    persist(); renderAll('smooth');
     showCurveReportModal(targetId, dataUrl);
     showToast('本地智能体分析完成！');
   }
@@ -1095,7 +1774,7 @@
           if (data.meta.vehicle) state.meta.vehicle = Object.assign({}, Store.DEFAULT_VEHICLE, data.meta.vehicle);
           if (Array.isArray(data.meta.routes) && data.meta.routes.length) state.meta.routes = data.meta.routes;
         }
-        persist(); renderVehicleForm(); renderAll();
+        persist(); renderVehicleForm(); renderAll('fromZero');
         showToast('备份数据已成功导入！');
       } catch (e) { showToast('导入失败：JSON 格式不正确'); }
     };
@@ -1107,13 +1786,36 @@
     $$('.tab-btn').forEach(function (btn) {
       btn.addEventListener('click', function () { switchTab(btn.getAttribute('data-go')); });
     });
+    window.addEventListener('resize', function () { updateTabbarPill(true); });
+
     $('#segRides').addEventListener('click', function () { switchSeg('rides'); });
     $('#segCharges').addEventListener('click', function () { switchSeg('charges'); });
 
+    // 首页实时路况折算胶囊条
+    $('#homeScenarioBar').addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-sc]');
+      if (!btn) return;
+      var k = btn.getAttribute('data-sc');
+      if (k === 'normal') {
+        state.meta.activeScenarios = [];
+      } else {
+        var idx = state.meta.activeScenarios.indexOf(k);
+        if (idx === -1) state.meta.activeScenarios.push(k);
+        else state.meta.activeScenarios.splice(idx, 1);
+      }
+      persist();
+      renderHome(compute(), 'smooth');
+    });
+
+    // 首页主按钮 & 充电双态按钮
     $('#homeAddRideBtn').addEventListener('click', function () { openRideModal('add'); });
     $('#recAddRideBtn').addEventListener('click', function () { openRideModal('add'); });
-    $('#homeSettleBtn').addEventListener('click', openSettleModal);
-    $('#recSettleBtn').addEventListener('click', openSettleModal);
+    $('#homeSettleBtn').addEventListener('click', function () { openSettleModal('start'); });
+    $('#recSettleBtn').addEventListener('click', function () { openSettleModal('settle'); });
+    $('#finishChargeBtn').addEventListener('click', finishActiveCharge);
+    $('#addCalendarAlarmBtn').addEventListener('click', function () { downloadChargeIcs(state.meta.activeCharge); });
+    $('#cancelChargingBtn').addEventListener('click', cancelActiveCharge);
+
     $('#topUploadBtn').addEventListener('click', function () { triggerCurveUpload(null); });
     $('#analyzeUploadZone').addEventListener('click', function () { triggerCurveUpload(null); });
     $('#homeGoAnalyzeBtn').addEventListener('click', function () { switchTab('analyze'); });
@@ -1141,7 +1843,23 @@
     $('#rideSaveBtn').addEventListener('click', saveRide);
     $('#fKm').addEventListener('keydown', function (e) { if (e.key === 'Enter') saveRide(); });
 
-    // 结算弹窗深度 & 环境标签
+    // 充电弹窗：模式切换 + 倒计时调节 + 结算标签
+    $('#chargeModeSeg').addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-cmode]');
+      if (btn) switchChargeModalMode(btn.getAttribute('data-cmode'));
+    });
+    $$('[data-dur-delta]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var delta = parseInt(btn.getAttribute('data-dur-delta'), 10) || 0;
+        var cur = parseInt($('#startChargeDurInput').value, 10) || 180;
+        $('#startChargeDurInput').value = clamp(cur + delta, 15, 720);
+        refreshStartEtaHint();
+      });
+    });
+    $('#startChargeDurInput').addEventListener('input', refreshStartEtaHint);
+    $('#confirmStartChargeBtn').addEventListener('click', function () { startChargingCountdown(false); });
+    $('#confirmStartAndAlarmBtn').addEventListener('click', function () { startChargingCountdown(true); });
+
     $('#settleDepthRow').addEventListener('click', function (e) {
       var btn = e.target.closest('[data-depth]');
       if (!btn) return;
@@ -1193,27 +1911,27 @@
     $('#cEndHms').addEventListener('change', syncDurationFromTimes);
     $('#curveRunAgentBtn').addEventListener('click', runAgentOnPendingCurve);
 
-    // 分析页图表交互委托
+    // 分析页图表交互委托（点击/切换图例时保持已展现状态，不重复播放入场动画）
     $('#overlayCurvesLegend').addEventListener('click', function (e) {
       var btn = e.target.closest('[data-toggle-curve]');
       if (!btn) return;
       var key = btn.getAttribute('data-toggle-curve');
       state.hiddenOverlayKeys[key] = !state.hiddenOverlayKeys[key];
-      renderOverlayCurvesChart(compute());
+      renderOverlayCurvesChart(compute(), true);
     });
     $('#rangeTrendChart').addEventListener('click', function (e) {
       var g = e.target.closest('[data-range-bar]');
       if (!g) return;
       var idx = parseInt(g.getAttribute('data-range-bar'), 10);
       state.selectedRangeIdx = state.selectedRangeIdx === idx ? null : idx;
-      renderRangeTrendChart(compute());
+      renderRangeTrendChart(compute(), true);
     });
     $('#energyTrendChart').addEventListener('click', function (e) {
       var g = e.target.closest('[data-energy-bar]');
       if (!g) return;
       var idx = parseInt(g.getAttribute('data-energy-bar'), 10);
       state.selectedEnergyIdx = state.selectedEnergyIdx === idx ? null : idx;
-      renderEnergyTrendChart(compute());
+      renderEnergyTrendChart(compute(), true);
     });
     $('#view-analyze').addEventListener('click', function (e) {
       var btn = e.target.closest('[data-open-report]');
@@ -1234,7 +1952,7 @@
           state.charges = state.charges.filter(function (ch) {
             return ch.curve || state.rides.some(function (x) { return x.chargeId === ch.id; });
           });
-          persist(); renderAll(); showToast('已删除骑行记录');
+          persist(); renderAll('smooth'); showToast('已删除骑行记录');
         }
       }
     });
@@ -1255,7 +1973,7 @@
           var ch = byId(state.charges, id);
           if (ch && ch.curve && ch.curve.imageId) Store.deleteCurveImage(ch.curve.imageId);
           state.charges = state.charges.filter(function (x) { return x.id !== id; });
-          persist(); renderAll(); showToast('已删除');
+          persist(); renderAll('smooth'); showToast('已删除');
         }
       }
     });
@@ -1267,7 +1985,7 @@
         var did = delBtn.getAttribute('data-del-route');
         state.meta.routes = state.meta.routes.filter(function (x) { return x.id !== did; });
         if (state.editRouteId === did) resetRouteForm();
-        persist(); renderRoutesEditor(); renderAll();
+        persist(); renderRoutesEditor(); renderAll('smooth');
         return;
       }
       var edBtn = e.target.closest('[data-edit-route]');
@@ -1293,12 +2011,12 @@
         var rt = byId(state.meta.routes, state.editRouteId);
         if (rt) { rt.label = lbl; rt.km = km; }
         resetRouteForm();
-        persist(); renderRoutesEditor(); renderAll();
+        persist(); renderRoutesEditor(); renderAll('smooth');
         showToast('路线已更新');
       } else {
         state.meta.routes.push({ id: Store.newId('rt'), icon: 'pin', label: lbl, km: km, note: '自定义路线' });
         resetRouteForm();
-        persist(); renderRoutesEditor(); renderAll();
+        persist(); renderRoutesEditor(); renderAll('smooth');
         showToast('已添加快捷路线');
       }
     });
@@ -1313,7 +2031,7 @@
       v.ratedRangeKm = Math.max(10, Math.min(200, parseFloat($('#vRatedKm').value) || 45));
       v.chargerEff = parseFloat($('#vEff').value) || 0.85;
       v.purchaseDate = $('#vDate').value || '';
-      persist(); renderAll(); showToast('车辆参数已保存');
+      persist(); renderAll('smooth'); showToast('车辆参数已保存');
     });
 
     $$('#themePills .theme-pill').forEach(function (btn) {
@@ -1335,9 +2053,11 @@
       if (!confirm('确定清空所有本地骑行与充电记录吗？此操作不可撤销。')) return;
       state.rides = [];
       state.charges = [];
+      state.meta.activeCharge = null;
+      state.meta.activeScenarios = [];
       state.meta.standaloneCurves = [];
       Store.clearAllCurveImages();
-      persist(); renderAll(); showToast('已清空全部记录');
+      persist(); renderAll('fromZero'); showToast('已清空全部记录');
     });
 
     $('#toastUndoBtn').addEventListener('click', function () {
@@ -1358,7 +2078,8 @@
     state.meta = Store.loadMeta();
 
     renderVehicleForm();
-    renderAll();
+    renderAll('fromZero');
+    requestAnimationFrame(function () { updateTabbarPill(true); });
 
     var splashCtrl = window.SplashController();
     bindEvents(splashCtrl);

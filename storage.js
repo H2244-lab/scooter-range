@@ -116,11 +116,30 @@
     }
   }
 
+  function normActiveCharge(ac) {
+    if (!ac || typeof ac !== 'object') return null;
+    var startedAt = Number(ac.startedAt);
+    var estDurationMin = Math.max(15, Math.min(720, Math.round(Number(ac.estDurationMin) || 180)));
+    if (!isFinite(startedAt) || startedAt <= 0) return null;
+    var estEndAt = Number(ac.estEndAt);
+    if (!isFinite(estEndAt) || estEndAt <= startedAt) estEndAt = startedAt + estDurationMin * 60000;
+    return {
+      startedAt: startedAt,
+      estDurationMin: estDurationMin,
+      estEndAt: estEndAt,
+      startOpenKm: Math.max(0, Number(ac.startOpenKm) || 0),
+      startRemainPct: Math.max(0, Math.min(99, Math.round(Number(ac.startRemainPct) || 20))),
+      note: typeof ac.note === 'string' ? ac.note.slice(0, 40) : ''
+    };
+  }
+
   function loadMeta() {
     var fallback = {
       vehicle: Object.assign({}, DEFAULT_VEHICLE),
       routes: DEFAULT_ROUTES.slice(),
       theme: 'auto', // 'auto' | 'light' | 'dark'
+      activeScenarios: [], // ['cold', 'passenger', 'rain']
+      activeCharge: null,
       standaloneCurves: [] // 未绑定到特定结算的独立分析记录
     };
     try {
@@ -141,10 +160,22 @@
           })
         : DEFAULT_ROUTES.slice();
       var theme = (m.theme === 'light' || m.theme === 'dark' || m.theme === 'auto') ? m.theme : 'auto';
+      var validSc = { cold: 1, passenger: 1, rain: 1 };
+      var activeScenarios = Array.isArray(m.activeScenarios)
+        ? m.activeScenarios.filter(function (k) { return !!validSc[k]; })
+        : [];
+      var activeCharge = normActiveCharge(m.activeCharge);
       var standaloneCurves = Array.isArray(m.standaloneCurves)
         ? m.standaloneCurves.map(normCurve).filter(Boolean).slice(-20)
         : [];
-      return { vehicle: vehicle, routes: routes, theme: theme, standaloneCurves: standaloneCurves };
+      return {
+        vehicle: vehicle,
+        routes: routes,
+        theme: theme,
+        activeScenarios: activeScenarios,
+        activeCharge: activeCharge,
+        standaloneCurves: standaloneCurves
+      };
     } catch (e) {
       return fallback;
     }
